@@ -1,0 +1,678 @@
+//! Draws messages as a quote sticker: for each author a round photo, and
+//! next to it a bubble with the name and what was said.
+//!
+//! Everything is laid out in units of its own, as if the sticker were about
+//! 400 wide, and then drawn at the scale that makes its longer side 512
+//! pixels, which is what Telegram asks of a sticker.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use cosmic_text::{
+    Attrs, Buffer, Color, Fallback, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+    fontdb,
+};
+use tiny_skia::{
+    FillRule, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap,
+    PremultipliedColorU8, SpreadMode, Transform,
+};
+use unicode_script::Script;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+
+/// The fonts travel inside the program: a server has none worth counting on.
+static REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+static SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf");
+static EMOJI: &[u8] = include_bytes!("../assets/fonts/Twemoji.Mozilla.ttf");
+const TEXT_FONT: &str = "Noto Sans";
+const EMOJI_FONT: &str = "Twemoji Mozilla";
+
+/// The longer side of a sticker, in pixels.
+const SIDE: f32 = 512.0;
+/// A quote narrower than this is not stretched to the full width: three
+/// letters across the whole sticker would shout.
+const MIN_WIDTH: f32 = 220.0;
+/// The diameter of the photo.
+const PHOTO: f32 = 36.0;
+/// Between the photo and the bubbles.
+const GAP: f32 = 8.0;
+/// Between two bubbles.
+const BETWEEN: f32 = 4.0;
+/// Between the edge of a bubble and what is written in it.
+const PAD_X: f32 = 12.0;
+const PAD_Y: f32 = 8.0;
+const CORNER: f32 = 16.0;
+/// The widest a line of text gets before it wraps.
+const LINE_WIDTH: f32 = 340.0;
+/// Font size and line height.
+const NAME_SIZE: (f32, f32) = (14.5, 19.0);
+const TEXT_SIZE: (f32, f32) = (16.0, 21.0);
+const INITIAL_SIZE: (f32, f32) = (16.0, 21.0);
+/// Longer texts are cut: shrunk to fit a sticker, nobody could read them.
+const LONGEST_TEXT: usize = 900;
+const LONGEST_NAME: usize = 32;
+
+const BUBBLE: Color = Color::rgb(0x24, 0x2B, 0x3A);
+const WHITE: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+/// The colors Telegram gives to names, picked by the author's id.
+const NAME_COLORS: [Color; 7] = [
+    Color::rgb(0xFF, 0x51, 0x6A),
+    Color::rgb(0xFF, 0x88, 0x5E),
+    Color::rgb(0xD6, 0x69, 0xED),
+    Color::rgb(0x54, 0xCB, 0x68),
+    Color::rgb(0x28, 0xC9, 0xB7),
+    Color::rgb(0x2A, 0x9E, 0xF1),
+    Color::rgb(0xFF, 0x72, 0x9F),
+];
+
+/// Who said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    /// Tells authors apart and picks the color of the name.
+    pub id: i64,
+    pub name: String,
+    /// The profile photo, as the JPEG Telegram keeps. Without one, or with one
+    /// that cannot be read, the circle holds the first letter of the name.
+    pub photo: Option<Arc<[u8]>>,
+}
+
+impl Author {
+    fn color(&self) -> Color {
+        let index = usize::try_from(self.id.rem_euclid(7)).unwrap_or_default();
+        NAME_COLORS[index]
+    }
+}
+
+/// One message of a quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    pub author: Author,
+    pub text: String,
+}
+
+/// A picture ready to be sent as a sticker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sticker {
+    pub webp: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Draws `quotes` one under another, in the order given.
+pub fn render(quotes: &[Quote]) -> Result<Sticker> {
+    ensure!(!quotes.is_empty(), "there is nothing to quote");
+    let mut pen = Pen::new();
+
+    // Laid out twice: once to learn how large the quote is, and once more at
+    // the scale that brings it to the size of a sticker.
+    let natural = Layout::new(&mut pen, quotes, 1.0);
+    let scale = SIDE / natural.width.max(MIN_WIDTH).max(natural.height);
+    let mut layout = Layout::new(&mut pen, quotes, scale);
+
+    let (width, height) = if natural.width.max(MIN_WIDTH) >= natural.height {
+        (SIDE, layout.height.min(SIDE))
+    } else {
+        (layout.width.min(SIDE), SIDE)
+    };
+    let (width, height) = (whole(width), whole(height));
+    let mut canvas = Pixmap::new(width, height).context("the sticker has no size")?;
+    layout.draw(&mut pen, &mut canvas);
+
+    let colors: Vec<u8> = canvas
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let color = pixel.demultiply();
+            [color.red(), color.green(), color.blue(), color.alpha()]
+        })
+        .collect();
+    let mut webp = Vec::new();
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(&colors, width, height, image_webp::ColorType::Rgba8)
+        .context("cannot pack the sticker")?;
+
+    Ok(Sticker {
+        webp,
+        width,
+        height,
+    })
+}
+
+/// What writes: the fonts and the letters already drawn once.
+struct Pen {
+    fonts: FontSystem,
+    drawn: SwashCache,
+}
+
+impl Pen {
+    fn new() -> Self {
+        let mut faces = fontdb::Database::new();
+        for font in [REGULAR, SEMIBOLD, EMOJI] {
+            faces.load_font_source(fontdb::Source::Binary(Arc::new(font)));
+        }
+        Self {
+            fonts: FontSystem::new_with_locale_and_db_and_fallback(
+                "uk-UA".to_owned(),
+                faces,
+                EmojiFallback,
+            ),
+            drawn: SwashCache::new(),
+        }
+    }
+
+    /// Lays `text` out in lines no wider than `line_width`.
+    fn block(
+        &mut self,
+        text: &str,
+        (size, line_height): (f32, f32),
+        weight: Weight,
+        line_width: f32,
+    ) -> Block {
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, line_height));
+        buffer.set_size(Some(line_width), None);
+        let attrs = Attrs::new().family(Family::Name(TEXT_FONT)).weight(weight);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+
+        let (mut width, mut height) = (0.0_f32, 0.0);
+        for line in buffer.layout_runs() {
+            width = width.max(line.line_w);
+            height = line.line_top + line.line_height;
+        }
+        Block {
+            buffer,
+            width,
+            height,
+        }
+    }
+
+    /// Writes `block` on `canvas` with its top left corner at `(left, top)`.
+    fn write(&mut self, canvas: &mut Pixmap, block: &mut Block, left: f32, top: f32, color: Color) {
+        let (left, top) = (nearest(left), nearest(top));
+        block.buffer.draw(
+            &mut self.fonts,
+            &mut self.drawn,
+            color,
+            |x, y, width, height, color| {
+                blend(canvas, left + x, top + y, width, height, color);
+            },
+        );
+    }
+}
+
+/// Text laid out in lines, and the room it takes.
+struct Block {
+    buffer: Buffer,
+    width: f32,
+    height: f32,
+}
+
+/// The emoji font steps in for whatever the text font has no glyph for.
+struct EmojiFallback;
+
+impl Fallback for EmojiFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        &[EMOJI_FONT]
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn script_fallback(&self, _script: Script, _locale: &str) -> &[&'static str] {
+        &[]
+    }
+}
+
+/// One message, placed.
+struct Bubble<'a> {
+    author: &'a Author,
+    /// The first of the author's messages in a row: it shows the photo and the name.
+    leads: bool,
+    name: Option<Block>,
+    text: Block,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+/// All the messages, placed one under another at a scale.
+struct Layout<'a> {
+    bubbles: Vec<Bubble<'a>>,
+    scale: f32,
+    width: f32,
+    height: f32,
+}
+
+impl<'a> Layout<'a> {
+    fn new(pen: &mut Pen, quotes: &'a [Quote], scale: f32) -> Self {
+        let scaled = |(size, line_height): (f32, f32)| (size * scale, line_height * scale);
+        let line_width = LINE_WIDTH * scale;
+        let mut bubbles: Vec<Bubble> = Vec::with_capacity(quotes.len());
+        let mut top = 0.0;
+
+        for quote in quotes {
+            let author = &quote.author;
+            let leads = bubbles
+                .last()
+                .is_none_or(|previous| previous.author != author);
+            let name = shortened(&author.name, LONGEST_NAME);
+            let name = (leads && !name.is_empty())
+                .then(|| pen.block(&name, scaled(NAME_SIZE), Weight::SEMIBOLD, line_width));
+            let text = pen.block(
+                &shortened(&quote.text, LONGEST_TEXT),
+                scaled(TEXT_SIZE),
+                Weight::NORMAL,
+                line_width,
+            );
+
+            let (name_width, name_height) = name
+                .as_ref()
+                .map_or((0.0, 0.0), |name| (name.width, name.height));
+            let width = name_width.max(text.width) + 2.0 * PAD_X * scale;
+            // Never lower than the photo beside it.
+            let height = (name_height + text.height + 2.0 * PAD_Y * scale).max(PHOTO * scale);
+            bubbles.push(Bubble {
+                author,
+                leads,
+                name,
+                text,
+                top,
+                width,
+                height,
+            });
+            top += height + BETWEEN * scale;
+        }
+
+        let widest = bubbles
+            .iter()
+            .map(|bubble| bubble.width)
+            .fold(0.0, f32::max);
+        Self {
+            bubbles,
+            scale,
+            width: (PHOTO + GAP) * scale + widest,
+            height: top - BETWEEN * scale,
+        }
+    }
+
+    fn draw(&mut self, pen: &mut Pen, canvas: &mut Pixmap) {
+        let scale = self.scale;
+        let left = (PHOTO + GAP) * scale;
+
+        for bubble in &mut self.bubbles {
+            if bubble.leads {
+                draw_photo(pen, canvas, bubble.author, bubble.top, scale);
+            }
+            if let Some(shape) = rounded(left, bubble.top, bubble.width, bubble.height, scale) {
+                fill(canvas, &shape, &plain(BUBBLE));
+            }
+
+            let mut top = bubble.top + PAD_Y * scale;
+            if let Some(name) = &mut bubble.name {
+                pen.write(
+                    canvas,
+                    name,
+                    left + PAD_X * scale,
+                    top,
+                    bubble.author.color(),
+                );
+                top += name.height;
+            }
+            pen.write(canvas, &mut bubble.text, left + PAD_X * scale, top, WHITE);
+        }
+    }
+}
+
+/// The photo of the author in a circle, or a circle of the author's color
+/// with the first letter of the name.
+fn draw_photo(pen: &mut Pen, canvas: &mut Pixmap, author: &Author, top: f32, scale: f32) {
+    let diameter = PHOTO * scale;
+    let radius = diameter / 2.0;
+    let Some(circle) = PathBuilder::from_circle(radius, top + radius, radius) else {
+        return;
+    };
+
+    if let Some(photo) = author.photo.as_deref().and_then(decode_photo) {
+        // The picture is squeezed into the square the circle is inscribed in.
+        let (width, height) = (f32::from(photo.1), f32::from(photo.2));
+        let transform =
+            Transform::from_scale(diameter / width, diameter / height).post_translate(0.0, top);
+        let paint = Paint {
+            shader: Pattern::new(
+                photo.0.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                1.0,
+                transform,
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill(canvas, &circle, &paint);
+        return;
+    }
+
+    fill(canvas, &circle, &plain(author.color()));
+    let initial: String = author
+        .name
+        .trim()
+        .chars()
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    let size = (INITIAL_SIZE.0 * scale, INITIAL_SIZE.1 * scale);
+    let mut letter = pen.block(&initial, size, Weight::SEMIBOLD, diameter);
+    let (left, above) = (radius - letter.width / 2.0, radius - letter.height / 2.0);
+    pen.write(canvas, &mut letter, left, top + above, WHITE);
+}
+
+/// The picture in a JPEG, with its width and height. `None` if it is not one.
+fn decode_photo(jpeg: &[u8]) -> Option<(Pixmap, u16, u16)> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let colors = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    let size = IntSize::from_wh(u32::from(info.width), u32::from(info.height))?;
+    // A JPEG has no transparency, so its colors are already what a pixmap holds.
+    Some((Pixmap::from_vec(colors, size)?, info.width, info.height))
+}
+
+/// A rectangle with round corners.
+fn rounded(left: f32, top: f32, width: f32, height: f32, scale: f32) -> Option<Path> {
+    // How far from a corner the control points of a quarter circle stand.
+    const ROUNDNESS: f32 = 0.447_715_25;
+    let corner = (CORNER * scale).min(width / 2.0).min(height / 2.0);
+    let (right, bottom) = (left + width, top + height);
+    let inset = corner * ROUNDNESS;
+
+    let mut path = PathBuilder::new();
+    path.move_to(left + corner, top);
+    path.line_to(right - corner, top);
+    path.cubic_to(right - inset, top, right, top + inset, right, top + corner);
+    path.line_to(right, bottom - corner);
+    path.cubic_to(
+        right,
+        bottom - inset,
+        right - inset,
+        bottom,
+        right - corner,
+        bottom,
+    );
+    path.line_to(left + corner, bottom);
+    path.cubic_to(
+        left + inset,
+        bottom,
+        left,
+        bottom - inset,
+        left,
+        bottom - corner,
+    );
+    path.line_to(left, top + corner);
+    path.cubic_to(left, top + inset, left + inset, top, left + corner, top);
+    path.close();
+    path.finish()
+}
+
+fn plain(color: Color) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.r(), color.g(), color.b(), color.a());
+    paint.anti_alias = true;
+    paint
+}
+
+fn fill(canvas: &mut Pixmap, shape: &Path, paint: &Paint) {
+    canvas.fill_path(shape, paint, FillRule::Winding, Transform::identity(), None);
+}
+
+/// Lays `color` over the rectangle of `canvas` that starts at `(left, top)`:
+/// this is how letters arrive, a pixel or a row at a time.
+fn blend(canvas: &mut Pixmap, left: i32, top: i32, width: u32, height: u32, color: Color) {
+    let alpha = u32::from(color.a());
+    if alpha == 0 {
+        return;
+    }
+    let (canvas_width, canvas_height) = (canvas.width(), canvas.height());
+    let stride = canvas_width as usize;
+    let pixels = canvas.pixels_mut();
+
+    // Colors in a pixmap are stored already multiplied by their opacity.
+    let own = |channel: u8| (u32::from(channel) * alpha + 127) / 255;
+    let (red, green, blue) = (own(color.r()), own(color.g()), own(color.b()));
+    let over = |new: u32, old: u8| new + (u32::from(old) * (255 - alpha) + 127) / 255;
+    let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+
+    for y in (0..height).filter_map(|row| u32::try_from(top.checked_add_unsigned(row)?).ok()) {
+        for x in
+            (0..width).filter_map(|column| u32::try_from(left.checked_add_unsigned(column)?).ok())
+        {
+            if x >= canvas_width || y >= canvas_height {
+                continue;
+            }
+            let pixel = &mut pixels[y as usize * stride + x as usize];
+            let opacity = over(alpha, pixel.alpha()).min(255);
+            let mixed = PremultipliedColorU8::from_rgba(
+                byte(over(red, pixel.red()).min(opacity)),
+                byte(over(green, pixel.green()).min(opacity)),
+                byte(over(blue, pixel.blue()).min(opacity)),
+                byte(opacity),
+            );
+            if let Some(mixed) = mixed {
+                *pixel = mixed;
+            }
+        }
+    }
+}
+
+/// `text` without the space around it, cut to `longest` characters.
+fn shortened(text: &str, longest: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(longest) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+/// A length in whole pixels, at least one.
+fn whole(length: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the length is clamped to the size of a sticker first"
+    )]
+    let pixels = length.ceil().clamp(1.0, SIDE) as u32;
+    pixels
+}
+
+/// The pixel a coordinate falls on.
+fn nearest(coordinate: f32) -> i32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "coordinates stay within a sticker"
+    )]
+    let pixel = coordinate.round() as i32;
+    pixel
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Author, Quote, Sticker, render};
+
+    const RED_PHOTO: &[u8] = include_bytes!("fixtures/red.jpg");
+    /// The color of the bubble, and the name colors of the authors 0, 2 and 5.
+    const BUBBLE: [u8; 4] = [0x24, 0x2B, 0x3A, 0xFF];
+    const RED: [u8; 4] = [0xFF, 0x51, 0x6A, 0xFF];
+    const VIOLET: [u8; 4] = [0xD6, 0x69, 0xED, 0xFF];
+    const BLUE: [u8; 4] = [0x2A, 0x9E, 0xF1, 0xFF];
+    const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+
+    fn quote(id: i64, name: &str, text: &str) -> Quote {
+        Quote {
+            author: Author {
+                id,
+                name: name.to_owned(),
+                photo: None,
+            },
+            text: text.to_owned(),
+        }
+    }
+
+    fn with_photo(mut quote: Quote, photo: &[u8]) -> Quote {
+        quote.author.photo = Some(Arc::from(photo));
+        quote
+    }
+
+    /// The pixels of a sticker, each as red, green, blue and opacity.
+    fn pixels(sticker: &Sticker) -> Vec<[u8; 4]> {
+        let mut decoder =
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&sticker.webp)).unwrap();
+        assert_eq!(decoder.dimensions(), (sticker.width, sticker.height));
+        assert!(decoder.has_alpha());
+        let mut bytes = vec![0; decoder.output_buffer_size().unwrap()];
+        decoder.read_image(&mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.to_vec()
+    }
+
+    /// The pixel of a short quote at a point given in the units the layout is
+    /// designed in: such a quote is 220 units wide, the photo takes the first
+    /// 36 of them, and the bubble starts at 44.
+    fn pixel_at(sticker: &Sticker, x: f32, y: f32) -> [u8; 4] {
+        let scale = 512.0 / 220.0;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
+        pixels(sticker)[y * sticker.width as usize + x]
+    }
+
+    #[test]
+    fn a_short_quote_is_a_sticker_512_wide() {
+        let sticker = render(&[quote(2, "Hlumak", "ок")]).unwrap();
+
+        assert_eq!(sticker.width, 512);
+        assert!(sticker.height <= 512, "{}", sticker.height);
+        assert!(sticker.webp.len() <= 512 * 1024, "{}", sticker.webp.len());
+        assert_eq!(&sticker.webp[..4], b"RIFF");
+        assert_eq!(&sticker.webp[8..12], b"WEBP");
+    }
+
+    #[test]
+    fn a_bubble_stands_next_to_a_circle_on_a_clear_background() {
+        let sticker = render(&[quote(2, "Hlumak", "ок")]).unwrap();
+
+        assert_eq!(pixel_at(&sticker, 0.5, 0.5)[3], 0, "outside the circle");
+        assert_eq!(pixel_at(&sticker, 5.0, 18.0), VIOLET, "inside the circle");
+        assert_eq!(pixel_at(&sticker, 40.0, 18.0)[3], 0, "between the two");
+        assert_eq!(pixel_at(&sticker, 49.0, 25.0), BUBBLE, "inside the bubble");
+        assert_eq!(pixel_at(&sticker, 215.0, 25.0)[3], 0, "past the bubble");
+    }
+
+    #[test]
+    fn each_author_has_a_color_of_their_own() {
+        let circle = |id| pixel_at(&render(&[quote(id, "Hlumak", "ок")]).unwrap(), 5.0, 18.0);
+        assert_eq!(circle(0), RED);
+        assert_eq!(circle(5), BLUE);
+        assert_eq!(circle(7), RED, "the colors go round");
+        assert_eq!(circle(-5), VIOLET, "a negative id has a color too");
+    }
+
+    #[test]
+    fn the_name_is_written_in_the_color_of_the_author_and_the_text_in_white() {
+        let sticker = render(&[quote(5, "Hlumak", "Привіт, світе")]).unwrap();
+        let pixels = pixels(&sticker);
+        let width = sticker.width as usize;
+        // To the right of the circle, where only the bubble is.
+        let in_bubble = |color| {
+            pixels
+                .iter()
+                .enumerate()
+                .filter(|(index, pixel)| index % width > 110 && **pixel == color)
+                .count()
+        };
+
+        assert!(in_bubble(BLUE) > 20, "the name: {}", in_bubble(BLUE));
+        assert!(in_bubble(WHITE) > 20, "the text: {}", in_bubble(WHITE));
+    }
+
+    #[test]
+    fn the_photo_of_the_author_fills_the_circle() {
+        let sticker = render(&[with_photo(quote(2, "Hlumak", "ок"), RED_PHOTO)]).unwrap();
+
+        for (x, y) in [(18.0, 18.0), (5.0, 18.0), (18.0, 31.0)] {
+            let [red, green, blue, alpha] = pixel_at(&sticker, x, y);
+            assert!(
+                red > 230 && green < 30 && blue < 30 && alpha == 255,
+                "({x}, {y}) is {red} {green} {blue} {alpha}"
+            );
+        }
+        assert_eq!(pixel_at(&sticker, 0.5, 0.5)[3], 0, "the photo is cut round");
+    }
+
+    #[test]
+    fn a_photo_that_cannot_be_read_gives_way_to_the_colored_circle() {
+        let sticker = render(&[with_photo(quote(2, "Hlumak", "ок"), b"not a photo")]).unwrap();
+        assert_eq!(pixel_at(&sticker, 5.0, 18.0), VIOLET);
+    }
+
+    #[test]
+    fn the_circle_without_a_photo_holds_the_first_letter() {
+        let sticker = render(&[quote(2, "Hlumak", "ок")]).unwrap();
+        let pixels = pixels(&sticker);
+        let width = sticker.width as usize;
+        let white_in_circle = pixels
+            .iter()
+            .enumerate()
+            .filter(|(index, pixel)| index % width < 84 && **pixel == WHITE)
+            .count();
+        assert!(white_in_circle > 20, "{white_in_circle}");
+    }
+
+    #[test]
+    fn emoji_are_drawn_in_color() {
+        let sticker = render(&[quote(2, "Hlumak", "😀")]).unwrap();
+        // The yellow of a smiling face, give or take what blending costs.
+        let yellow = pixels(&sticker)
+            .iter()
+            .filter(|[red, green, blue, _]| *red > 240 && (190..215).contains(green) && *blue < 90)
+            .count();
+        assert!(yellow > 300, "{yellow}");
+    }
+
+    #[test]
+    fn messages_of_one_author_in_a_row_share_the_name() {
+        let same = render(&[quote(1, "Ann", "раз"), quote(1, "Ann", "два")]).unwrap();
+        let different = render(&[quote(1, "Ann", "раз"), quote(2, "Bob", "два")]).unwrap();
+        let alone = render(&[quote(1, "Ann", "раз")]).unwrap();
+
+        assert!(
+            alone.height < same.height,
+            "two messages are taller than one"
+        );
+        assert!(same.height < different.height, "a second name takes a line");
+    }
+
+    #[test]
+    fn a_long_quote_is_512_tall_and_narrower() {
+        let text = "Дуже довге повідомлення, яке займає багато рядків. ".repeat(18);
+        let sticker = render(&[quote(2, "Hlumak", &text)]).unwrap();
+
+        assert_eq!(sticker.height, 512);
+        assert!(sticker.width < 512, "{}", sticker.width);
+        assert!(sticker.webp.len() <= 512 * 1024, "{}", sticker.webp.len());
+    }
+
+    #[test]
+    fn an_endless_message_is_cut_so_that_it_stays_readable() {
+        let endless = render(&[quote(2, "Hlumak", &"слово ".repeat(5000))]).unwrap();
+        assert_eq!(endless.height, 512);
+        assert!(endless.width > 300, "{}", endless.width);
+    }
+
+    #[test]
+    fn there_is_no_sticker_without_messages() {
+        assert!(render(&[]).is_err());
+    }
+}

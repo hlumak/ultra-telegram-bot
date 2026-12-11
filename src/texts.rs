@@ -6,8 +6,16 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 /tag_all_without_msg — тегнути всіх без повідомлення\n\
 /set_tag_msg — змінити повідомлення для тегування\n\
 /rmkb — прибрати клавіатуру, яку залишив інший бот\n\
-/dl — завантажити відео чи фото з TikTok, Instagram або Pinterest\n\n\
+/dl — завантажити відео чи фото з TikTok, Instagram або Pinterest\n\
+/q — зробити стікер-цитату з повідомлення (у відповідь на нього); \
+/q 3 — разом із двома наступними\n\
+/qs, /qd — додати стікер-цитату до паку групи або прибрати з нього\n\n\
 Посилання на TikTok, Instagram чи Pinterest у чаті я сам перетворюю на відео або фото.\n\n\
+🎲 !інфа [текст] — вірогідність події у відсотках\n\
+!хто [текст] — обрати будь-кого з учасників\n\
+!сватаємо, !шиперимо — обрати двох учасників\n\
+!відповідь [текст] — «так» чи «ні»\n\
+/leave_join_random — вийти з рандому або повернутися\n\n\
 Суми з валютою — «50 баксів», «100€», «2к грн», «0.1 btc» — переводжу в гривні, долари, \
 євро, фунти та злоті за поточним курсом.\n\n\
 Автор: @v_hlumak · <a href=\"https://github.com/hlumak/ultra-telegram-bot\">GitHub</a>";
@@ -43,3 +51,36 @@ pub const DOWNLOADS_UNAVAILABLE: &str = "Завантаження зараз н�
 
 pub const REMOVE_BUTTON: &str = "🗑 Видалити";
 pub const CANNOT_REMOVE: &str = "Це повідомлення вже не вдасться прибрати.";
+
+pub const GAMES_NOT_CONFIGURED: &str =
+    "Вибір учасників не налаштований: власнику бота треба додати API_ID та API_HASH.";
+pub const NOT_ENOUGH_PLAYERS: &str = "Замало учасників для рандому.";
+pub const LEFT_GAMES: &str =
+    "Вас прибрано зі списку для рандому. Щоб повернутися, надішліть /leave_join_random ще раз.";
+pub const JOINED_GAMES: &str = "Ви знову у списку для рандому.";
+
+pub const QUOTE_USAGE: &str = "Надішліть /q у відповідь на повідомлення, з якого зробити стікер. \
+/q 3 — разом із двома наступними, /q -3 — із двома попередніми.";
+pub const QUOTE_FAILED: &str = "Не вдалося зробити стікер 😔";
+pub const QUOTED_PHOTO: &str = "🖼 Фото";
+pub const QUOTED_VIDEO: &str = "🎬 Відео";
+pub const QUOTED_ANIMATION: &str = "🎞 GIF";
+pub const QUOTED_STICKER: &str = "Стікер";
+pub const QUOTED_VOICE: &str = "🎤 Голосове повідомлення";
+pub const QUOTED_VIDEO_NOTE: &str = "📹 Відеоповідомлення";
+pub const QUOTED_AUDIO: &str = "🎵 Аудіо";
+pub const QUOTED_DOCUMENT: &str = "📎 Файл";
+pub const QUOTED_POLL: &str = "📊 Опитування";
+pub const QUOTED_OTHER: &str = "…";
+
+pub const SAVE_USAGE: &str = "Надішліть /qs у відповідь на стікер-цитату, яку я зробив. \
+Можна обрати емодзі: /qs 💜";
+pub const SAVE_FAILED: &str = "Не вдалося додати стікер до паку. Якщо пак ще не створено, \
+спершу запустіть мене в особистих повідомленнях і спробуйте ще раз.";
+/// HTML; `{link}` is the address of the pack.
+pub const SAVED: &str = "Додано до <a href=\"{link}\">стікерпаку групи</a> ✨";
+pub const DROP_USAGE: &str = "Надішліть /qd у відповідь на стікер зі стікерпаку цієї групи.";
+pub const DROPPED: &str = "Стікер прибрано з паку.";
+pub const DROP_FAILED: &str = "Не вдалося прибрати стікер з паку.";
+pub const PACK_TITLE: &str = "цитати";
+pub const PACK_TITLE_ALONE: &str = "Цитати";

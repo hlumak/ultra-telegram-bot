@@ -6,22 +6,28 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 dotenvy = "0.15.7"
+fastrand = "2.5"
 frankenstein = { version = "0.54", features = ["client-reqwest"] }
 grammers-client = "0.12"
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
+image-webp = "0.2"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 reqwest = { version = "0.13", features = ["multipart", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-script = "0.5.9"
 url = "2.5.9"
 yt-dlp = "2.11"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["net"] }

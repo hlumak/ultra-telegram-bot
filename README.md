@@ -4,7 +4,8 @@
 
 A fast multitool Telegram bot for group chats, written in Rust. It tags everyone,
 turns TikTok, Instagram and Pinterest links into videos and photos, converts the
-money people mention, and removes reply keyboards other bots leave behind.
+money people mention, makes quote stickers out of messages, plays games of chance,
+and removes reply keyboards other bots leave behind.
 
 This is a rewrite of the original Node.js bot; the old code is in the git history.
 
@@ -21,6 +22,15 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   - Reads UAH, USD, EUR, GBP, PLN, BTC, ETH and TON, by sign, code or name
   - Understands "1 000,50", "1,000.50", "2к" and "1.5 млн"
   - Each answer has a red 🗑 button that removes it, for anyone in the chat
+- **Quote stickers**: answer a message with `/q` and the bot draws it as a sticker,
+  with the author's photo and name
+  - `/q 3` takes the two messages after it as well, `/q -3` the two before it
+  - `/qs` saves a sticker to the group's own sticker pack, `/qd` removes it
+- **Games of chance**, typed as ordinary messages (Russian spellings work too)
+  - `!інфа завтра буде сніг`: how likely it is, in percent
+  - `!хто з'їв торт`: picks a member of the chat
+  - `!сватаємо`, `!шиперимо`: picks two members
+  - `!відповідь йти на пари?`: yes or no
 - **Keyboard removal**: clears a reply keyboard stuck in the chat
 - Works in groups, supergroups and forum topics
 
@@ -32,12 +42,26 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 | `/tag_all_without_msg` | Tag everyone, without the tag message |
 | `/set_tag_msg` | Set the tag message (reply to a message, or send it to the bot privately) |
 | `/dl <link>` | Download the video or photos behind a link |
+| `/q [n]` | Make a quote sticker of the message replied to; `n` adds its neighbors (up to 10) |
+| `/qs [emoji]` | Save the quote sticker replied to into the group's sticker pack |
+| `/qd` | Remove the sticker replied to from the group's sticker pack |
+| `/leave_join_random` | Step out of the games of chance, or back in |
 | `/rmkb` | Remove a reply keyboard left by another bot |
 | `/about` | About the bot |
 
 Links pasted into a chat are picked up without `/dl`, and amounts of money are
 converted, when the bot can see ordinary messages: make it an admin, or turn off
 privacy mode in @BotFather.
+
+The games are picked up the same way. `!хто` and `!сватаємо` choose among the
+group's members, so like `/tag_all` they need `API_ID` and `API_HASH`; so does
+`/q` with a number, and that one works in supergroups only, because the Bot API
+cannot fetch a message by its id.
+
+The group's sticker pack is created by the first `/qs`. Telegram wants every pack
+to belong to a person, so it belongs to whoever sent that first `/qs`; the bot
+keeps adding to it on their behalf. Quotes show plain text: formatting, pictures
+and custom emoji inside the quoted messages are left out.
 
 Exchange rates come from Coinbase's public API, which needs no key. They are
 fetched when the first amount shows up and refreshed at most once an hour; if
@@ -64,7 +88,7 @@ updated daily. Nothing is installed system-wide.
 | Variable | Required | Purpose |
 |---|---|---|
 | `BOT_TOKEN` | yes | Token from @BotFather |
-| `API_ID`, `API_HASH` | for tagging | From [my.telegram.org](https://my.telegram.org); needed to list group members |
+| `API_ID`, `API_HASH` | for tagging, `!хто`, `/q 3` | From [my.telegram.org](https://my.telegram.org); needed to list group members and to read messages by id |
 | `DATA_DIR` | no | Where the database and sessions live (default `data`) |
 | `LIBS_DIR` | no | Where the download tools live (default `libs`) |
 | `MAX_DOWNLOADS` | no | How many downloads run at once (default: one per CPU core, at most 3) |
@@ -96,6 +120,12 @@ cargo clippy --all-targets
 ```
 
 Set `RUST_LOG=info,ultra_potuzhniy_bot=debug` to see each handled message in the log.
+
+## Credits
+
+Quote stickers are drawn with fonts that ship inside the program, see
+[assets/fonts](assets/fonts/README.md): Noto Sans (SIL Open Font License 1.1) and
+Twemoji Mozilla (emoji graphics © Twitter, Inc and other contributors, CC BY 4.0).
 
 ## License
 

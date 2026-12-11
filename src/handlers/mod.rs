@@ -4,4 +4,6 @@ pub mod about;
 pub mod convert;
 pub mod download;
 pub mod keyboard;
+pub mod quote;
+pub mod random;
 pub mod tag;

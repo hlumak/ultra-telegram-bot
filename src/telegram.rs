@@ -40,6 +40,15 @@ impl Bot {
     pub fn http(&self) -> reqwest::Client {
         self.0.client.clone()
     }
+
+    /// Where to download a file from, given the path `getFile` reports for it.
+    pub fn file_url(&self, file_path: &str) -> String {
+        // The API lives at `<server>/bot<token>`, the files at `<server>/file/bot<token>`.
+        match self.0.api_url.rsplit_once("/bot") {
+            Some((server, token)) => format!("{server}/file/bot{token}/{file_path}"),
+            None => format!("{}/{file_path}", self.0.api_url),
+        }
+    }
 }
 
 #[async_trait]
@@ -182,6 +191,20 @@ pub async fn reply_text(bot: &Bot, message: &Message, text: &str) -> Result<(), 
         .chat_id(target.chat_id)
         .maybe_message_thread_id(target.thread_id)
         .text(text)
+        .reply_parameters(reply_to(message))
+        .build();
+    bot.send_message(&params).await.map(drop)
+}
+
+/// Sends `html` as a reply to `message`, with Telegram's HTML formatting.
+pub async fn reply_html(bot: &Bot, message: &Message, html: &str) -> Result<(), Error> {
+    let target = Target::of(message);
+    let params = SendMessageParams::builder()
+        .chat_id(target.chat_id)
+        .maybe_message_thread_id(target.thread_id)
+        .text(html)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(LinkPreviewOptions::builder().is_disabled(true).build())
         .reply_parameters(reply_to(message))
         .build();
     bot.send_message(&params).await.map(drop)

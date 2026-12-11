@@ -54,6 +54,19 @@ pub fn private_message(text: &str) -> Message {
     message(r#"{"id":5,"type":"private","first_name":"Ann"}"#, text)
 }
 
+/// A message with `text`, sent by user 5 to the supergroup -100 in reply to
+/// the message `replied`, given as Telegram describes it.
+pub fn group_reply(text: &str, replied: &str) -> Message {
+    let text = Value::from(text);
+    serde_json::from_str(&format!(
+        r#"{{"message_id":7,"date":1700000000,
+            "chat":{{"id":-100,"type":"supergroup","title":"Group"}},
+            "from":{{"id":5,"is_bot":false,"first_name":"Ann"}},"text":{text},
+            "reply_to_message":{replied}}}"#
+    ))
+    .unwrap()
+}
+
 fn message(chat: &str, text: &str) -> Message {
     let text = Value::from(text);
     serde_json::from_str(&format!(

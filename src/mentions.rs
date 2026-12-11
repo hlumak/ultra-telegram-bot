@@ -18,7 +18,7 @@ pub struct Member {
 
 impl Member {
     /// Returns the mention as HTML and the length of its visible text in UTF-16 units.
-    fn mention(&self) -> (String, usize) {
+    pub fn mention(&self) -> (String, usize) {
         if let Some(username) = &self.username {
             let html = format!("@{username}");
             let units = html.encode_utf16().count();
@@ -72,7 +72,7 @@ pub fn chunks(members: &[Member]) -> Vec<String> {
 }
 
 /// Escapes the three characters Telegram's HTML mode treats specially.
-fn escape_html(text: &str) -> Cow<'_, str> {
+pub fn escape_html(text: &str) -> Cow<'_, str> {
     if !text.contains(['&', '<', '>']) {
         return Cow::Borrowed(text);
     }

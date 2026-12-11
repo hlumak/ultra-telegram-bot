@@ -10,7 +10,8 @@ use tracing::{debug, error};
 
 use crate::command::Command;
 use crate::downloader::Downloader;
-use crate::handlers::{about, convert, download, keyboard, tag};
+use crate::games;
+use crate::handlers::{about, convert, download, keyboard, quote, random, tag};
 use crate::media_links;
 use crate::members::Members;
 use crate::money;
@@ -101,13 +102,18 @@ impl App {
             }
             Some(Command::SetTagMessage) => tag::start_setup(self, message).await,
             Some(Command::Download) => download::command(self, message).await,
+            Some(Command::ToggleGames) => random::toggle(self, message).await,
+            Some(Command::Quote) => quote::make(self, message).await,
+            Some(Command::SaveQuote) => quote::save(self, message).await,
+            Some(Command::DropQuote) => quote::drop_saved(self, message).await,
             Some(Command::Start) => Ok(()),
             None => self.route_plain(message).await,
         }
     }
 
-    /// A message that is not a command: money to convert, a video link to
-    /// fetch, or (privately) the content a user owes after `/set_tag_msg`.
+    /// A message that is not a command: a game of chance, money to convert,
+    /// a video link to fetch, or (privately) the content a user owes after
+    /// `/set_tag_msg`.
     async fn route_plain(&self, message: &Message) -> Result<()> {
         let text = download::text_of(message);
         let owes_tag_message = message
@@ -117,6 +123,10 @@ impl App {
         // What the user owes comes first, even if it mentions a price or a link.
         if is_private(message) && owes_tag_message {
             return tag::finish_setup(self, message).await;
+        }
+
+        if let Some(game) = games::parse(text) {
+            return random::play(self, message, game).await;
         }
 
         let amounts = money::find(text);

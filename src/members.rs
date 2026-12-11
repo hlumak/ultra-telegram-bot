@@ -1,6 +1,6 @@
-//! Lists the members of a group.
+//! Lists the members of a group and reads its messages by their ids.
 //!
-//! The Bot API has no method for that, so the bot also signs in over `MTProto`
+//! The Bot API has no method for either, so the bot also signs in over `MTProto`
 //! (Telegram's native protocol) with the same token and asks there.
 
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
+use grammers_client::peer::Peer;
 use grammers_client::sender::SenderPoolFatHandle;
 use grammers_client::session::storages::SqliteSession;
 use grammers_client::session::types::{PeerId, PeerKind, PeerRef};
@@ -17,6 +18,17 @@ use tracing::info;
 
 use crate::config::MtprotoConfig;
 use crate::mentions::Member;
+
+/// A message of a group, as far as a quote needs it.
+pub struct Fetched {
+    pub id: i32,
+    /// Tells authors apart; zero when the sender is unknown.
+    pub author_id: i64,
+    pub name: String,
+    /// The sender's account, if the sender is a person or a bot.
+    pub user: Option<u64>,
+    pub text: String,
+}
 
 pub struct Members {
     client: Client,
@@ -87,6 +99,38 @@ impl Members {
             });
         }
         Ok(members)
+    }
+
+    /// The messages of the group with these ids, in the order asked for.
+    /// Deleted ones and service notices ("Ann joined") are left out.
+    pub async fn messages(&self, chat_id: i64, ids: &[i32]) -> Result<Vec<Fetched>> {
+        let peer = self.peer(chat_id).await?;
+        let found = self.client.get_messages_by_id(peer, ids).await?;
+
+        let messages = found
+            .into_iter()
+            .flatten()
+            .filter(|message| message.action().is_none())
+            .map(|message| {
+                let sender = message.sender();
+                let author_id = sender
+                    .and_then(|sender| sender.id().bare_id())
+                    .unwrap_or_default();
+                let (name, user) = match sender {
+                    Some(Peer::User(user)) => (user.full_name(), u64::try_from(author_id).ok()),
+                    Some(other) => (other.name().unwrap_or_default().to_owned(), None),
+                    None => (String::new(), None),
+                };
+                Fetched {
+                    id: message.id(),
+                    author_id,
+                    name,
+                    user,
+                    text: message.text().to_owned(),
+                }
+            })
+            .collect();
+        Ok(messages)
     }
 
     /// Closes the connection and waits for it to wind down.

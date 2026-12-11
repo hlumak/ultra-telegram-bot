@@ -7,18 +7,32 @@ pub enum Command {
     Start,
     About,
     RemoveKeyboard,
-    TagAll { with_message: bool },
+    TagAll {
+        with_message: bool,
+    },
     SetTagMessage,
     Download,
+    /// `/leave_join_random`: step out of the games of chance, or back in.
+    ToggleGames,
+    /// `/q`: make a quote sticker.
+    Quote,
+    /// `/qs`: save a quote sticker to the pack of the group.
+    SaveQuote,
+    /// `/qd`: remove a sticker from the pack of the group.
+    DropQuote,
 }
 
 /// The commands shown in Telegram's `/` menu, with their descriptions.
-const MENU: [(&str, &str); 6] = [
+const MENU: [(&str, &str); 10] = [
     ("tag_all", "Тегнути всіх учасників групи"),
     ("tag_all_without_msg", "Тегнути всіх без повідомлення"),
     ("set_tag_msg", "Змінити повідомлення для тегування"),
     ("rmkb", "Прибрати клавіатуру іншого бота"),
     ("dl", "Завантажити відео чи фото за посиланням"),
+    ("q", "Зробити стікер-цитату з повідомлення"),
+    ("qs", "Додати стікер-цитату до паку групи"),
+    ("qd", "Прибрати стікер з паку групи"),
+    ("leave_join_random", "Вийти з рандому або повернутися"),
     ("about", "Про бота та автора"),
 ];
 
@@ -46,6 +60,10 @@ impl Command {
             }),
             "set_tag_msg" => Some(Self::SetTagMessage),
             "dl" => Some(Self::Download),
+            "leave_join_random" => Some(Self::ToggleGames),
+            "q" => Some(Self::Quote),
+            "qs" => Some(Self::SaveQuote),
+            "qd" => Some(Self::DropQuote),
             _ => None,
         }
     }
@@ -91,6 +109,13 @@ mod tests {
             Command::parse("/dl https://vm.tiktok.com/x", BOT),
             Some(Command::Download)
         );
+        assert_eq!(
+            Command::parse("/leave_join_random", BOT),
+            Some(Command::ToggleGames)
+        );
+        assert_eq!(Command::parse("/q 3", BOT), Some(Command::Quote));
+        assert_eq!(Command::parse("/qs 💜", BOT), Some(Command::SaveQuote));
+        assert_eq!(Command::parse("/qd", BOT), Some(Command::DropQuote));
     }
 
     #[test]
