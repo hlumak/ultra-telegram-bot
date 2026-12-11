@@ -3282,6 +3282,7 @@ name = "ultra-potuzhniy-bot"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dotenvy",
  "frankenstein",
  "grammers-client",
@@ -3293,6 +3294,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",

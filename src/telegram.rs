@@ -1,15 +1,121 @@
-//! Small helpers over the Bot API client.
+//! The Bot API client and small helpers over it.
 
-use frankenstein::client_reqwest::Bot;
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use frankenstein::methods::{SendChatActionParams, SendMessageParams};
 use frankenstein::types::{
     ChatAction, ChatType, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message,
     ReplyMarkup, ReplyParameters,
 };
 use frankenstein::{AsyncTelegramApi, Error, ParseMode};
+use reqwest::multipart::{Form, Part};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio_util::io::ReaderStream;
+
+/// How much of a file is read and sent at a time. Every piece costs a trip to
+/// a helper thread, so small pieces make an upload needlessly expensive.
+const UPLOAD_CHUNK: usize = 256 * 1024;
+
+/// The Bot API client: frankenstein's own, except for how it uploads files.
+///
+/// Theirs streams a file 4 KB at a time and without announcing its size; this
+/// one sends large pieces and says up front how much is coming, which takes a
+/// fraction of the processor time (see `bench/bench.py`).
+#[derive(Clone)]
+pub struct Bot(frankenstein::client_reqwest::Bot);
+
+impl Bot {
+    /// A client for the API at `api_url`, which ends with the bot's token.
+    pub fn new(api_url: String) -> Self {
+        Self(frankenstein::client_reqwest::Bot::new_url(api_url))
+    }
+
+    /// The HTTP client underneath, for the bot's other requests: sharing it
+    /// spares the memory of a second one.
+    pub fn http(&self) -> reqwest::Client {
+        self.0.client.clone()
+    }
+}
+
+#[async_trait]
+impl AsyncTelegramApi for Bot {
+    type Error = Error;
+
+    async fn request<Params, Output>(
+        &self,
+        method: &str,
+        params: Option<Params>,
+    ) -> Result<Output, Error>
+    where
+        Params: Serialize + std::fmt::Debug + Send,
+        Output: DeserializeOwned,
+    {
+        self.0.request(method, params).await
+    }
+
+    async fn request_with_form_data<Params, Output>(
+        &self,
+        method: &str,
+        params: Params,
+        files: Vec<(&str, PathBuf)>,
+    ) -> Result<Output, Error>
+    where
+        Params: Serialize + std::fmt::Debug + Send,
+        Output: DeserializeOwned,
+    {
+        let fields = match serde_json::to_value(&params) {
+            Ok(Value::Object(fields)) => fields,
+            Ok(_) => serde_json::Map::new(),
+            Err(source) => {
+                let input = format!("{params:?}");
+                return Err(Error::JsonEncode { source, input });
+            }
+        };
+
+        let mut form = Form::new();
+        for (name, value) in fields {
+            // A file's own field only names the attachment, which follows below.
+            if files.iter().any(|(file, _)| *file == name) {
+                continue;
+            }
+            form = match value {
+                Value::String(text) => form.text(name, text),
+                other => form.text(name, other.to_string()),
+            };
+        }
+        for (name, path) in files {
+            let file = tokio::fs::File::open(&path)
+                .await
+                .map_err(Error::ReadFile)?;
+            let length = file.metadata().await.map_err(Error::ReadFile)?.len();
+            let file_name = path
+                .file_name()
+                .map_or_default(|name| name.to_string_lossy().into_owned());
+            let body = reqwest::Body::wrap_stream(ReaderStream::with_capacity(file, UPLOAD_CHUNK));
+            let part = Part::stream_with_length(body, length).file_name(file_name);
+            form = form.part(name.to_owned(), part);
+        }
+
+        let url = format!("{}/{method}", self.0.api_url);
+        let response = self.0.client.post(url).multipart(form).send().await?;
+        let succeeded = response.status().is_success();
+        let body = response.text().await?;
+        let outcome = if succeeded {
+            serde_json::from_str(&body).map(Ok)
+        } else {
+            serde_json::from_str(&body).map(|refusal| Err(Error::Api(refusal)))
+        };
+        outcome.map_err(|source| Error::JsonDecode {
+            source,
+            input: body,
+        })?
+    }
+}
 
 /// Where an answer goes: a chat and, in forum groups, the topic inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +265,114 @@ pub fn is_forbidden(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::start_link;
+    use frankenstein::AsyncTelegramApi;
+    use frankenstein::methods::SendVideoParams;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use super::{Bot, UPLOAD_CHUNK, is_forbidden, start_link};
+
+    /// A Bot API that answers one request with `status` and `reply`, and
+    /// hands back what it was sent.
+    async fn api(status: u16, reply: &'static str) -> (Bot, JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bot = Bot::new(format!(
+            "http://{}/bot1:test",
+            listener.local_addr().unwrap()
+        ));
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0; 16 * 1024];
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0, "the request ended early");
+                request.extend_from_slice(&buffer[..read]);
+
+                let Some(head_end) = position(&request, b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .expect("the request must say how long it is")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if request.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+        (bot, server)
+    }
+
+    fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    #[tokio::test]
+    async fn a_file_is_uploaded_whole_with_its_size_said_up_front() {
+        const SENT: &str =
+            r#"{"ok":true,"result":{"message_id":9,"date":0,"chat":{"id":5,"type":"private"}}}"#;
+        let (bot, server) = api(200, SENT).await;
+
+        // Several pieces long, and not a whole number of them.
+        let content: Vec<u8> = (0..=250).cycle().take(UPLOAD_CHUNK * 2 + 123).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, &content).unwrap();
+
+        let params = SendVideoParams::builder()
+            .chat_id(5)
+            .video(path)
+            .duration(7)
+            .build();
+        let message = bot.send_video(&params).await.unwrap().result;
+        assert_eq!(message.message_id, 9);
+
+        let request = server.await.unwrap();
+        assert!(
+            position(&request, &content).is_some(),
+            "the file arrives intact"
+        );
+        for field in [
+            &b"name=\"video\"; filename=\"clip.mp4\""[..],
+            b"name=\"chat_id\"\r\n\r\n5\r\n",
+            b"name=\"duration\"\r\n\r\n7\r\n",
+        ] {
+            let field_text = String::from_utf8_lossy(field);
+            assert!(position(&request, field).is_some(), "{field_text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_upload_is_an_api_error() {
+        const REFUSED: &str = r#"{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}"#;
+        let (bot, server) = api(403, REFUSED).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"video").unwrap();
+
+        let params = SendVideoParams::builder().chat_id(5).video(path).build();
+        let error = bot.send_video(&params).await.unwrap_err();
+        assert!(is_forbidden(&error), "{error}");
+        server.await.unwrap();
+    }
 
     #[test]
     fn start_link_opens_the_bot_with_a_parameter() {

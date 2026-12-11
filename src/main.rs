@@ -1,5 +1,6 @@
 //! A multitool Telegram bot for group chats: tags everyone, removes stray reply
-//! keyboards, turns `TikTok`, Instagram and Pinterest links into videos and photos, and is built to have more tools added under `handlers/`.
+//! keyboards, turns `TikTok`, Instagram and Pinterest links into videos and photos,
+//! converts the money mentioned in a chat, and is built to have more tools added under `handlers/`.
 
 mod app;
 mod command;
@@ -9,9 +10,13 @@ mod handlers;
 mod media_links;
 mod members;
 mod mentions;
+mod money;
+mod rates;
 mod store;
 mod tag_message;
 mod telegram;
+#[cfg(test)]
+mod testing;
 mod texts;
 
 use std::sync::Arc;
@@ -19,7 +24,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use frankenstein::AsyncTelegramApi;
-use frankenstein::client_reqwest::Bot;
 use frankenstein::methods::{GetUpdatesParams, SetMyCommandsParams};
 use frankenstein::types::AllowedUpdate;
 use frankenstein::updates::UpdateContent;
@@ -32,14 +36,31 @@ use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
 use crate::members::Members;
+use crate::rates::Rates;
 use crate::store::Store;
+use crate::telegram::Bot;
 
 /// Seconds Telegram holds a `getUpdates` request open while there is nothing new.
 const LONG_POLL_SECS: u32 = 50;
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Threads for what cannot be awaited: reading the files being uploaded and
+/// looking up addresses. They come and go with the work.
+const MAX_HELPER_THREADS: usize = 4;
+
+fn main() -> Result<()> {
+    // One thread is plenty. The bot itself only waits on the network; the
+    // heavy lifting is done by the download tools, which are other processes.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(MAX_HELPER_THREADS)
+        .thread_keep_alive(Duration::from_secs(2))
+        .build()
+        .context("cannot start the async runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     // The token lives in a git-ignored `.env` file, never in the source.
     // Variables already set in the environment take precedence.
     let _ = dotenvy::dotenv();
@@ -64,7 +85,11 @@ async fn main() -> Result<()> {
 
 /// Connects everything the bot needs before it starts answering.
 async fn start(config: &Config) -> Result<App> {
-    let bot = Bot::new(&config.bot_token);
+    let api = config
+        .bot_api_url
+        .as_deref()
+        .unwrap_or("https://api.telegram.org");
+    let bot = Bot::new(format!("{api}/bot{}", config.bot_token));
     let me = bot
         .get_me()
         .await
@@ -90,6 +115,9 @@ async fn start(config: &Config) -> Result<App> {
         libs_dir: config.libs_dir.clone(),
         work_dir: config.data_dir.join("downloads"),
         cookies: config.cookies_file.clone(),
+        max_downloads: config
+            .max_downloads
+            .unwrap_or_else(downloader::default_concurrency),
         third_party_fallback: config.third_party_fallback,
     };
     let downloader = match Downloader::install(settings).await {
@@ -107,6 +135,8 @@ async fn start(config: &Config) -> Result<App> {
         warn!("could not register the command menu: {error}");
     }
 
+    let rates = Rates::new(bot.http(), rates::COINBASE.to_owned());
+
     Ok(App::new(
         bot,
         me.id,
@@ -114,15 +144,16 @@ async fn start(config: &Config) -> Result<App> {
         store,
         members,
         downloader,
+        rates,
     ))
 }
 
-/// Long-polls for messages and handles each one in its own task, until a
+/// Long-polls for messages and button presses and handles each one in its own task, until a
 /// shutdown signal arrives; then lets the handlers already running finish.
 async fn poll(app: &Arc<App>) {
     let mut params = GetUpdatesParams::builder()
         .timeout(LONG_POLL_SECS)
-        .allowed_updates(vec![AllowedUpdate::Message])
+        .allowed_updates(vec![AllowedUpdate::Message, AllowedUpdate::CallbackQuery])
         .maybe_offset(offset_past_backlog(&app.bot).await)
         .build();
     let mut handlers = JoinSet::new();
@@ -149,9 +180,15 @@ async fn poll(app: &Arc<App>) {
 
         for update in updates {
             params.offset = Some(i64::from(update.update_id) + 1);
-            if let UpdateContent::Message(message) = update.content {
-                let app = Arc::clone(app);
-                handlers.spawn(async move { app.handle(*message).await });
+            let app = Arc::clone(app);
+            match update.content {
+                UpdateContent::Message(message) => {
+                    handlers.spawn(async move { app.handle(*message).await });
+                }
+                UpdateContent::CallbackQuery(query) => {
+                    handlers.spawn(async move { app.handle_callback(*query).await });
+                }
+                _ => {}
             }
         }
     }

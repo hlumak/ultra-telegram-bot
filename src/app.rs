@@ -5,17 +5,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use anyhow::Result;
-use frankenstein::client_reqwest::Bot;
-use frankenstein::types::Message;
+use frankenstein::types::{CallbackQuery, Message};
 use tracing::{debug, error};
 
 use crate::command::Command;
 use crate::downloader::Downloader;
-use crate::handlers::{about, download, keyboard, tag};
+use crate::handlers::{about, convert, download, keyboard, tag};
 use crate::media_links;
 use crate::members::Members;
+use crate::money;
+use crate::rates::Rates;
 use crate::store::Store;
-use crate::telegram::{is_group, is_private};
+use crate::telegram::{Bot, is_group, is_private};
 
 pub struct App {
     pub bot: Bot,
@@ -26,6 +27,7 @@ pub struct App {
     pub members: Option<Members>,
     /// `None` when the download tools could not be installed.
     pub downloader: Option<Arc<Downloader>>,
+    pub rates: Rates,
     /// Users who ran `/set_tag_msg` in a group and now owe the bot a private
     /// message with the new content: user id → group chat id.
     pending_tag_setups: Mutex<HashMap<u64, i64>>,
@@ -39,6 +41,7 @@ impl App {
         store: Store,
         members: Option<Members>,
         downloader: Option<Arc<Downloader>>,
+        rates: Rates,
     ) -> Self {
         Self {
             bot,
@@ -47,6 +50,7 @@ impl App {
             store,
             members,
             downloader,
+            rates,
             pending_tag_setups: Mutex::default(),
         }
     }
@@ -64,6 +68,13 @@ impl App {
                 chat = message.chat.id,
                 "handling a message failed: {error:#}"
             ),
+        }
+    }
+
+    /// Handles a press of a button under one of the bot's messages.
+    pub async fn handle_callback(&self, query: CallbackQuery) {
+        if let Err(error) = convert::remove(self, &query).await {
+            error!(user = query.from.id, "handling a button failed: {error:#}");
         }
     }
 
@@ -95,21 +106,31 @@ impl App {
         }
     }
 
-    /// A message that is not a command: a video link to fetch, or (privately)
-    /// the content a user owes after `/set_tag_msg`.
+    /// A message that is not a command: money to convert, a video link to
+    /// fetch, or (privately) the content a user owes after `/set_tag_msg`.
     async fn route_plain(&self, message: &Message) -> Result<()> {
-        let links = media_links::find(download::text_of(message));
+        let text = download::text_of(message);
         let owes_tag_message = message
             .from
             .as_ref()
             .is_some_and(|user| self.pending_tag_setups().contains_key(&user.id));
+        // What the user owes comes first, even if it mentions a price or a link.
+        if is_private(message) && owes_tag_message {
+            return tag::finish_setup(self, message).await;
+        }
 
-        if is_private(message) && (owes_tag_message || links.is_empty()) {
-            tag::finish_setup(self, message).await
-        } else if links.is_empty() {
-            Ok(())
-        } else {
+        let amounts = money::find(text);
+        let links = media_links::find(text);
+        if !amounts.is_empty() {
+            convert::reply(self, message, &amounts).await?;
+        }
+
+        if !links.is_empty() {
             download::post_all(self, message, &links).await
+        } else if is_private(message) && amounts.is_empty() {
+            tag::finish_setup(self, message).await
+        } else {
+            Ok(())
         }
     }
 
@@ -125,5 +146,71 @@ impl App {
         self.pending_tag_setups
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::{
+        NOTHING, RATES, SENT, app, body, group_message, method, private_message, serve,
+    };
+    use crate::texts;
+
+    #[tokio::test]
+    async fn money_in_a_private_chat_is_converted() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![(200, RATES)]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(private_message("100 грн")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        let text = body(&requests[0])["text"].as_str().unwrap().to_owned();
+        assert!(text.starts_with("🇺🇦 <b>100\u{a0}₴</b>\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_private_message_without_money_is_still_about_the_tag_message() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(private_message("привіт")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(body(&requests[0])["text"], texts::NO_PENDING_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_awaited_tag_message_that_mentions_money_is_saved_not_converted() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![(200, RATES)]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+        app.pending_tag_setups().insert(5, -100);
+
+        app.handle(private_message("Скидаємось по 200 грн!")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "sendMessage");
+        assert_eq!(body(&requests[0])["text"], texts::TAG_MESSAGE_UPDATED);
+        assert_eq!(rates.requests(), NOTHING);
+        assert!(app.store.tag_message(-100).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_command_that_mentions_money_is_only_a_command() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![(200, RATES)]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_message("/about 50$")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(body(&requests[0])["text"], texts::ABOUT);
+        assert_eq!(rates.requests(), NOTHING);
     }
 }

@@ -1,0 +1,138 @@
+//! What the tests share: a scripted HTTP server that stands in for Telegram
+//! and for the rates service, and a bot wired to it.
+
+use std::sync::{Arc, Mutex};
+
+use frankenstein::types::Message;
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::app::App;
+use crate::rates::Rates;
+use crate::store::Store;
+use crate::telegram::Bot;
+
+/// What the rates service sends, cut down to a few currencies and with round
+/// numbers: one dollar is 40 hryvnias, 0.8 euros, half a pound and 4 zlotys.
+pub const RATES: &str = r#"{"data":{"currency":"USD","rates":{"AED":"3.6725","BTC":"0.00002",
+    "ETH":"0.0005","EUR":"0.8","GBP":"0.5","PLN":"4","TON":"1.25","UAH":"40","USD":"1.0",
+    "USDT":"1.0008","ZWL":"322"}}}"#;
+/// The rates service on a bad day.
+pub const DOWN: (u16, &str) = (500, r#"{"errors":[{"id":"internal_server_error"}]}"#);
+
+/// Telegram's answer to a message sent.
+pub const SENT: (u16, &str) = (
+    200,
+    r#"{"ok":true,"result":{"message_id":9,"date":0,"chat":{"id":5,"type":"private"}}}"#,
+);
+/// Telegram's answer to a request that only succeeds or fails.
+pub const DONE: (u16, &str) = (200, r#"{"ok":true,"result":true}"#);
+
+/// What a server that was left alone has received.
+pub const NOTHING: [&str; 0] = [];
+
+/// A bot named `@multi_bot` that talks to `telegram` and reads rates from
+/// `rates`, with an empty database. The directory holds the database: keep it.
+pub async fn app(telegram: &Server, rates: &Server) -> (App, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("bot.db")).await.unwrap();
+    let bot = Bot::new(format!("{}/bot1:test", telegram.url));
+    let rates = Rates::new(bot.http(), format!("{}/rates", rates.url));
+    let app = App::new(bot, 1, "multi_bot".to_owned(), store, None, None, rates);
+    (app, dir)
+}
+
+/// A message with `text`, sent by user 5 to the supergroup -100.
+pub fn group_message(text: &str) -> Message {
+    message(r#"{"id":-100,"type":"supergroup","title":"Group"}"#, text)
+}
+
+/// A message with `text`, sent by user 5 to the bot privately.
+pub fn private_message(text: &str) -> Message {
+    message(r#"{"id":5,"type":"private","first_name":"Ann"}"#, text)
+}
+
+fn message(chat: &str, text: &str) -> Message {
+    let text = Value::from(text);
+    serde_json::from_str(&format!(
+        r#"{{"message_id":7,"date":1700000000,"chat":{chat},
+            "from":{{"id":5,"is_bot":false,"first_name":"Ann"}},"text":{text}}}"#
+    ))
+    .unwrap()
+}
+
+/// The Bot API method a request to Telegram calls.
+pub fn method(request: &str) -> &str {
+    let path = request.split(' ').nth(1).unwrap();
+    path.strip_prefix("/bot1:test/").unwrap()
+}
+
+/// The JSON a request carries.
+pub fn body(request: &str) -> Value {
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+pub struct Server {
+    /// The address of the server, without a trailing slash.
+    pub url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// The requests received so far, each with its head and body.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Starts a server that answers one request per reply, each with the given
+/// status and JSON body. Once the replies run out it refuses connections.
+pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+
+    let seen = Arc::clone(&requests);
+    tokio::spawn(async move {
+        for (status, reply) in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            seen.lock().unwrap().push(request);
+
+            let response = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    Server { url, requests }
+}
+
+/// Reads one request to its end: the head and as much body as it announces.
+async fn read_request(socket: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        let read = socket.read(&mut buffer).await.unwrap();
+        assert_ne!(read, 0, "the request ended early");
+        request.extend_from_slice(&buffer[..read]);
+
+        let text = String::from_utf8_lossy(&request);
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let length: usize = text[..head_end]
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+            .unwrap_or(0);
+        if request.len() >= head_end + 4 + length {
+            return text.into_owned();
+        }
+    }
+}

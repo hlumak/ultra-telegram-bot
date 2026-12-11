@@ -6,6 +6,9 @@ use anyhow::{Context, Result, bail};
 
 pub struct Config {
     pub bot_token: String,
+    /// Where the Bot API is, when it is not Telegram's own: a self-hosted
+    /// `telegram-bot-api` server, or the mock that `bench/bench.py` runs.
+    pub bot_api_url: Option<String>,
     /// `None` when `API_ID`/`API_HASH` are absent: tagging is then switched off.
     pub mtproto: Option<MtprotoConfig>,
     pub data_dir: PathBuf,
@@ -13,6 +16,8 @@ pub struct Config {
     pub libs_dir: PathBuf,
     /// A `cookies.txt` for the sites that only serve logged-in users.
     pub cookies_file: Option<PathBuf>,
+    /// How many downloads may run at once; `None` leaves it to the machine's size.
+    pub max_downloads: Option<u32>,
     /// Whether posts blocked in the bot's region may be fetched through an
     /// outside service, which then sees the links.
     pub third_party_fallback: bool,
@@ -43,12 +48,22 @@ impl Config {
             _ => bail!("API_ID and API_HASH must be set together"),
         };
 
+        let max_downloads = match get("MAX_DOWNLOADS") {
+            Some(count) => match count.trim().parse() {
+                Ok(count) if count > 0 => Some(count),
+                _ => bail!("MAX_DOWNLOADS must be a number, 1 or more"),
+            },
+            None => None,
+        };
+
         Ok(Self {
             bot_token,
+            bot_api_url: get("BOT_API_URL").map(|url| url.trim().trim_end_matches('/').to_owned()),
             mtproto,
             data_dir: get("DATA_DIR").map_or_else(|| PathBuf::from("data"), PathBuf::from),
             libs_dir: get("LIBS_DIR").map_or_else(|| PathBuf::from("libs"), PathBuf::from),
             cookies_file: get("COOKIES_FILE").map(PathBuf::from),
+            max_downloads,
             third_party_fallback: get("THIRD_PARTY_FALLBACK")
                 .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on")),
         })
@@ -79,10 +94,12 @@ mod tests {
     fn token_alone_is_enough() {
         let config = config(&[("BOT_TOKEN", "1:abc")]).unwrap();
         assert_eq!(config.bot_token, "1:abc");
+        assert!(config.bot_api_url.is_none());
         assert!(config.mtproto.is_none());
         assert_eq!(config.data_dir.to_str(), Some("data"));
         assert_eq!(config.libs_dir.to_str(), Some("libs"));
         assert!(config.cookies_file.is_none());
+        assert!(config.max_downloads.is_none());
         assert!(!config.third_party_fallback);
     }
 
@@ -100,11 +117,29 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_api_address_loses_its_trailing_slash() {
+        let config = config(&[
+            ("BOT_TOKEN", "1:abc"),
+            ("BOT_API_URL", " http://127.0.0.1:8081/ "),
+        ])
+        .unwrap();
+        assert_eq!(config.bot_api_url.as_deref(), Some("http://127.0.0.1:8081"));
+    }
+
+    #[test]
+    fn the_number_of_downloads_at_once_can_be_set() {
+        let config = config(&[("BOT_TOKEN", "1:abc"), ("MAX_DOWNLOADS", " 2 ")]).unwrap();
+        assert_eq!(config.max_downloads, Some(2));
+    }
+
+    #[test]
     fn broken_settings_are_rejected() {
         assert!(config(&[]).is_err());
         assert!(config(&[("BOT_TOKEN", "  ")]).is_err());
         assert!(config(&[("BOT_TOKEN", "1:abc"), ("API_ID", "42")]).is_err());
         assert!(config(&[("BOT_TOKEN", "1:abc"), ("API_ID", "x"), ("API_HASH", "h")]).is_err());
+        assert!(config(&[("BOT_TOKEN", "1:abc"), ("MAX_DOWNLOADS", "0")]).is_err());
+        assert!(config(&[("BOT_TOKEN", "1:abc"), ("MAX_DOWNLOADS", "many")]).is_err());
     }
 
     #[test]

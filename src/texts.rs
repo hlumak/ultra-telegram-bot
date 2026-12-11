@@ -8,6 +8,8 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 /rmkb — прибрати клавіатуру, яку залишив інший бот\n\
 /dl — завантажити відео чи фото з TikTok, Instagram або Pinterest\n\n\
 Посилання на TikTok, Instagram чи Pinterest у чаті я сам перетворюю на відео або фото.\n\n\
+Суми з валютою — «50 баксів», «100€», «2к грн», «0.1 btc» — переводжу в гривні, долари, \
+євро, фунти та злоті за поточним курсом.\n\n\
 Автор: @v_hlumak · <a href=\"https://github.com/hlumak/ultra-telegram-bot\">GitHub</a>";
 
 pub const KEYBOARD_REMOVED: &str = "⌨️ Клавіатуру прибрано";
@@ -38,3 +40,6 @@ pub const LOGIN_REQUIRED: &str =
 pub const DOWNLOAD_USAGE: &str = "Додайте посилання на допис із TikTok, Instagram або Pinterest: \
     /dl https://vm.tiktok.com/…";
 pub const DOWNLOADS_UNAVAILABLE: &str = "Завантаження зараз недоступне.";
+
+pub const REMOVE_BUTTON: &str = "🗑 Видалити";
+pub const CANNOT_REMOVE: &str = "Це повідомлення вже не вдасться прибрати.";

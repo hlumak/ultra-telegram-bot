@@ -1,6 +1,5 @@
 //! The message a group has chosen to open `/tag_all` with.
 
-use frankenstein::client_reqwest::Bot;
 use frankenstein::methods::{
     SendAnimationParams, SendAudioParams, SendDocumentParams, SendMessageParams, SendPhotoParams,
     SendStickerParams, SendVideoNoteParams, SendVideoParams, SendVoiceParams,
@@ -9,7 +8,7 @@ use frankenstein::types::{Message, MessageEntity};
 use frankenstein::{AsyncTelegramApi, Error};
 use serde::{Deserialize, Serialize};
 
-use crate::telegram::Target;
+use crate::telegram::{Bot, Target};
 
 /// Stored as JSON. Text keeps its entities, so formatting and custom emoji survive;
 /// media is kept as a Telegram `file_id`, which only the bot that received it can reuse.
