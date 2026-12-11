@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <radialGradient id="sky" cx="50%" cy="44%" r="75%">
+      <stop offset="0" stop-color="#2F8BFF"/>
+      <stop offset="0.55" stop-color="#0057B7"/>
+      <stop offset="1" stop-color="#062A66"/>
+    </radialGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#FFE45C" stop-opacity="0.95"/>
+      <stop offset="0.55" stop-color="#FFD700" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#FFD700" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="field" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE14A"/>
+      <stop offset="1" stop-color="#F5B800"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#C3CFDF"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF6B0"/>
+      <stop offset="1" stop-color="#FFC400"/>
+    </linearGradient>
+    <radialGradient id="eye" cx="50%" cy="60%" r="60%">
+      <stop offset="0" stop-color="#FFFBD6"/>
+      <stop offset="1" stop-color="#FFC400"/>
+    </radialGradient>
+    <!-- Cross-stitch ornament of a vyshyvanka -->
+    <pattern id="stitch" width="44" height="44" patternUnits="userSpaceOnUse">
+      <rect width="44" height="44" fill="#FFFFFF"/>
+      <polygon points="22,3 41,22 22,41 3,22" fill="#D7263D"/>
+      <polygon points="22,13 31,22 22,31 13,22" fill="#FFFFFF"/>
+      <rect x="18" y="18" width="8" height="8" fill="#141414"/>
+      <rect x="-4" y="-4" width="8" height="8" fill="#141414"/>
+      <rect x="40" y="-4" width="8" height="8" fill="#141414"/>
+      <rect x="-4" y="40" width="8" height="8" fill="#141414"/>
+      <rect x="40" y="40" width="8" height="8" fill="#141414"/>
+    </pattern>
+    <clipPath id="shirtClip">
+      <path d="M196 1024 V872 Q196 742 340 722 H684 Q828 742 828 872 V1024 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Sky and sun rays -->
+  <rect width="1024" height="1024" fill="url(#sky)"/>
+  <g fill="#FFFFFF" opacity="0.09">
+    <path d="M512 470 L420 -80 L604 -80 Z"/>
+    <path d="M512 470 L760 -80 L960 -80 Z"/>
+    <path d="M512 470 L1100 60 L1100 250 Z"/>
+    <path d="M512 470 L1100 420 L1100 610 Z"/>
+    <path d="M512 470 L-80 60 L-80 250 Z"/>
+    <path d="M512 470 L-80 420 L-80 610 Z"/>
+    <path d="M512 470 L64 -80 L264 -80 Z"/>
+  </g>
+  <circle cx="512" cy="470" r="400" fill="url(#glow)"/>
+
+  <!-- Wheat-yellow field: with the sky it makes the flag -->
+  <path d="M0 800 Q512 720 1024 800 V1024 H0 Z" fill="url(#field)"/>
+
+  <!-- Lightning striking the head -->
+  <polygon points="756,122 660,306 726,306 656,446 828,262 760,262 814,122"
+           fill="url(#bolt)" stroke="#0A1F44" stroke-width="14" stroke-linejoin="round"/>
+
+  <!-- Vyshyvanka -->
+  <path d="M196 1024 V872 Q196 742 340 722 H684 Q828 742 828 872 V1024 Z" fill="#FFFFFF"/>
+  <g clip-path="url(#shirtClip)">
+    <rect x="468" y="716" width="88" height="320" fill="url(#stitch)"/>
+    <rect x="232" y="716" width="88" height="320" fill="url(#stitch)"/>
+    <rect x="704" y="716" width="88" height="320" fill="url(#stitch)"/>
+    <g fill="none" stroke="#141414" stroke-width="6">
+      <path d="M462 716 V1030 M562 716 V1030 M226 716 V1030 M326 716 V1030 M698 716 V1030 M798 716 V1030"/>
+    </g>
+  </g>
+  <path d="M196 1024 V872 Q196 742 340 722 H684 Q828 742 828 872 V1024"
+        fill="none" stroke="#0A1F44" stroke-width="16" stroke-linejoin="round"/>
+
+  <!-- Neck -->
+  <rect x="446" y="640" width="132" height="96" rx="18" fill="#93A1B5" stroke="#0A1F44" stroke-width="16"/>
+
+  <!-- Ears -->
+  <rect x="262" y="430" width="56" height="104" rx="20" fill="#93A1B5" stroke="#0A1F44" stroke-width="16"/>
+  <rect x="706" y="430" width="56" height="104" rx="20" fill="#93A1B5" stroke="#0A1F44" stroke-width="16"/>
+
+  <!-- Head -->
+  <rect x="298" y="292" width="428" height="376" rx="96" fill="url(#steel)" stroke="#0A1F44" stroke-width="16"/>
+  <path d="M336 372 Q346 322 400 316" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" opacity="0.9"/>
+
+  <!-- Visor with determined eyes -->
+  <rect x="344" y="388" width="336" height="128" rx="64" fill="#0A1F44"/>
+  <path d="M386 430 L478 452 V470 Q434 500 392 474 Z" fill="url(#eye)"/>
+  <path d="M638 430 L546 452 V470 Q590 500 632 474 Z" fill="url(#eye)"/>
+
+  <!-- Oseledets: the Cossack forelock -->
+  <path d="M572 300 C556 214 430 188 338 232 C246 276 212 384 226 492
+           C232 540 250 578 270 596 C262 520 280 432 330 376
+           C384 316 462 296 540 306 Z"
+        fill="#141414" stroke="#0A1F44" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M520 262 C450 236 372 252 324 300" fill="none" stroke="#4A4A4A" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- Cossack moustache -->
+  <g fill="#141414" stroke="#0A1F44" stroke-width="8" stroke-linejoin="round">
+    <path id="whisker" d="M512 556 C474 522 398 528 356 580 C322 624 318 700 288 762
+             C352 742 410 686 430 628 C456 606 490 600 512 606 Z"/>
+    <use href="#whisker" transform="translate(1024 0) scale(-1 1)"/>
+  </g>
+</svg>

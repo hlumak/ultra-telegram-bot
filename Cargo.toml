@@ -1,0 +1,33 @@
+[package]
+name = "ultra-potuzhniy-bot"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+frankenstein = { version = "0.54", features = ["client-reqwest"] }
+grammers-client = "0.12"
+grammers-session = { version = "0.12", features = ["sqlite-storage"] }
+libsql = { version = "0.10", default-features = false, features = ["core"] }
+reqwest = "0.13"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.9"
+yt-dlp = "2.11"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

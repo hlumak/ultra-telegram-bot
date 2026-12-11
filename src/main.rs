@@ -1,0 +1,203 @@
+//! A multitool Telegram bot for group chats: tags everyone, removes stray reply
+//! keyboards, turns `TikTok`, Instagram and Pinterest links into videos and photos, and is built to have more tools added under `handlers/`.
+
+mod app;
+mod command;
+mod config;
+mod downloader;
+mod handlers;
+mod media_links;
+mod members;
+mod mentions;
+mod store;
+mod tag_message;
+mod telegram;
+mod texts;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use frankenstein::AsyncTelegramApi;
+use frankenstein::client_reqwest::Bot;
+use frankenstein::methods::{GetUpdatesParams, SetMyCommandsParams};
+use frankenstein::types::AllowedUpdate;
+use frankenstein::updates::UpdateContent;
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+
+use crate::app::App;
+use crate::command::Command;
+use crate::config::{Config, bot_id_from_token};
+use crate::downloader::{Downloader, Settings};
+use crate::members::Members;
+use crate::store::Store;
+
+/// Seconds Telegram holds a `getUpdates` request open while there is nothing new.
+const LONG_POLL_SECS: u32 = 50;
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // The token lives in a git-ignored `.env` file, never in the source.
+    // Variables already set in the environment take precedence.
+    let _ = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,yt_dlp=error".into()),
+        )
+        .init();
+
+    let config = Config::from_env()?;
+    let app = Arc::new(start(&config).await?);
+    info!("running as @{}", app.bot_username);
+
+    poll(&app).await;
+
+    info!("shutting down");
+    if let Some(members) = Arc::into_inner(app).and_then(|app| app.members) {
+        members.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Connects everything the bot needs before it starts answering.
+async fn start(config: &Config) -> Result<App> {
+    let bot = Bot::new(&config.bot_token);
+    let me = bot
+        .get_me()
+        .await
+        .context("getMe failed: check BOT_TOKEN and the network")?
+        .result;
+
+    tokio::fs::create_dir_all(&config.data_dir)
+        .await
+        .with_context(|| format!("cannot create {}", config.data_dir.display()))?;
+    let store = Store::open(config.data_dir.join("bot.db")).await?;
+
+    let members = if let Some(mtproto) = &config.mtproto {
+        // One session file per bot, so switching tokens never reuses a stale login.
+        let bot_id = bot_id_from_token(&config.bot_token)?;
+        let session = config.data_dir.join(format!("session-{bot_id}.db"));
+        Some(Members::connect(mtproto, &config.bot_token, &session).await?)
+    } else {
+        warn!("API_ID/API_HASH are not set: /tag_all is switched off");
+        None
+    };
+
+    let settings = Settings {
+        libs_dir: config.libs_dir.clone(),
+        work_dir: config.data_dir.join("downloads"),
+        cookies: config.cookies_file.clone(),
+        third_party_fallback: config.third_party_fallback,
+    };
+    let downloader = match Downloader::install(settings).await {
+        Ok(downloader) => Some(downloader),
+        Err(error) => {
+            warn!("downloads are switched off: {error:#}");
+            None
+        }
+    };
+
+    let commands = SetMyCommandsParams::builder()
+        .commands(Command::menu())
+        .build();
+    if let Err(error) = bot.set_my_commands(&commands).await {
+        warn!("could not register the command menu: {error}");
+    }
+
+    Ok(App::new(
+        bot,
+        me.id,
+        me.username.unwrap_or_default(),
+        store,
+        members,
+        downloader,
+    ))
+}
+
+/// Long-polls for messages and handles each one in its own task, until a
+/// shutdown signal arrives; then lets the handlers already running finish.
+async fn poll(app: &Arc<App>) {
+    let mut params = GetUpdatesParams::builder()
+        .timeout(LONG_POLL_SECS)
+        .allowed_updates(vec![AllowedUpdate::Message])
+        .maybe_offset(offset_past_backlog(&app.bot).await)
+        .build();
+    let mut handlers = JoinSet::new();
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+
+    loop {
+        let result = tokio::select! {
+            () = &mut shutdown => break,
+            result = app.bot.get_updates(&params) => result,
+        };
+        // Reap the handlers that finished since the last round.
+        while handlers.try_join_next().is_some() {}
+
+        let updates = match result {
+            Ok(response) => response.result,
+            Err(error) => {
+                error!("getUpdates failed: {error}");
+                tokio::select! {
+                    () = &mut shutdown => break,
+                    () = tokio::time::sleep(RETRY_DELAY) => continue,
+                }
+            }
+        };
+
+        for update in updates {
+            params.offset = Some(i64::from(update.update_id) + 1);
+            if let UpdateContent::Message(message) = update.content {
+                let app = Arc::clone(app);
+                handlers.spawn(async move { app.handle(*message).await });
+            }
+        }
+    }
+
+    while handlers.join_next().await.is_some() {}
+}
+
+/// Skips whatever piled up while the bot was offline, so that a restart does
+/// not replay hours-old commands. Returns the offset to start polling from.
+async fn offset_past_backlog(bot: &Bot) -> Option<i64> {
+    let newest = GetUpdatesParams::builder().offset(-1).timeout(0).build();
+    match bot.get_updates(&newest).await {
+        Ok(response) => response
+            .result
+            .last()
+            .map(|update| i64::from(update.update_id) + 1),
+        Err(error) => {
+            warn!("could not skip the backlog: {error}");
+            None
+        }
+    }
+}
+
+/// Resolves on Ctrl+C or, on Unix, on SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}

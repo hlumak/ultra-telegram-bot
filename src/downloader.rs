@@ -1,0 +1,829 @@
+//! Downloads the videos and photos behind the supported links.
+//!
+//! Two tools do the work: `yt-dlp` fetches videos and `gallery-dl` fetches
+//! photos. The bot keeps its own copies of both, and of `ffmpeg`, in a project
+//! folder: it installs what is missing and updates them daily, so nothing but
+//! Python (for `gallery-dl`) has to be on the machine.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+use tracing::{info, warn};
+use url::Url;
+use yt_dlp::client::deps::LibraryInstaller;
+use yt_dlp::executor::Executor;
+
+use crate::media_links;
+
+/// The Bot API refuses uploads larger than this.
+const MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// ... and photos larger than this.
+const MAX_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+/// How many files one link may turn into: two full albums.
+const MAX_FILES: usize = 20;
+const MAX_CONCURRENT_DOWNLOADS: u32 = 3;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(3);
+const INSTALL_TIMEOUT: Duration = Duration::from_mins(5);
+const HTTP_TIMEOUT: Duration = Duration::from_mins(1);
+/// A download that fails on a network hiccup is tried again.
+const ATTEMPTS: u32 = 3;
+/// The sites change often enough to break tools that are a few weeks old.
+const UPDATE_EVERY: Duration = Duration::from_hours(24);
+const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(1);
+const UPDATE_STAMP: &str = ".yt-dlp-updated";
+/// A free public service that fetches `TikTok` posts from another country.
+const THIRD_PARTY_API: &str = "https://www.tikwm.com/api/";
+
+pub struct Settings {
+    /// Where the tools live.
+    pub libs_dir: PathBuf,
+    /// Where downloads are kept until they are sent.
+    pub work_dir: PathBuf,
+    /// A `cookies.txt` for the sites that only serve logged-in users.
+    pub cookies: Option<PathBuf>,
+    /// Whether a post `TikTok` blocks in the bot's region may be fetched
+    /// through [`THIRD_PARTY_API`], which then gets to see the link.
+    pub third_party_fallback: bool,
+}
+
+pub struct Downloader {
+    yt_dlp: PathBuf,
+    /// `None` if it could not be installed; `yt-dlp` then looks for one itself.
+    ffmpeg: Option<PathBuf>,
+    /// `None` if it could not be installed; photos are then unavailable.
+    gallery_dl: Option<PathBuf>,
+    settings: Settings,
+    http: reqwest::Client,
+    slots: Semaphore,
+}
+
+/// What a link turned into. The files are deleted when this value is dropped.
+pub struct Download {
+    pub files: Vec<MediaFile>,
+    _dir: TempDir,
+}
+
+pub struct MediaFile {
+    pub path: PathBuf,
+    pub kind: FileKind,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Photo,
+    Video,
+    Animation,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    #[error("the file is larger than Telegram accepts from bots")]
+    TooLarge,
+    #[error("the site does not show this post in the bot's region")]
+    RegionBlocked,
+    #[error("the site shows this post only to logged-in users")]
+    LoginRequired,
+    #[error(transparent)]
+    Failed(#[from] anyhow::Error),
+}
+
+/// Why a tool failed, as far as its error message tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Problem {
+    RegionBlocked,
+    LoginRequired,
+    /// A network hiccup: worth another try.
+    Transient,
+    Other,
+}
+
+/// The fields of `yt-dlp --print-json` the bot cares about.
+#[derive(Deserialize, Default)]
+struct Info {
+    width: Option<f64>,
+    height: Option<f64>,
+    duration: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ThirdPartyReply {
+    code: i64,
+    #[serde(default)]
+    msg: String,
+    data: Option<ThirdPartyPost>,
+}
+
+#[derive(Deserialize)]
+struct ThirdPartyPost {
+    /// The video without a watermark.
+    play: Option<String>,
+    /// Set instead of a video for a photo post.
+    images: Option<Vec<String>>,
+    duration: Option<f64>,
+}
+
+impl Downloader {
+    /// Makes sure the tools are in place, downloading whatever is missing.
+    /// The first run takes a while: `ffmpeg` is a large download.
+    pub async fn install(mut settings: Settings) -> Result<Arc<Self>> {
+        tokio::fs::create_dir_all(&settings.libs_dir).await?;
+        tokio::fs::create_dir_all(&settings.work_dir).await?;
+        // The tools are run from other directories, so they need absolute paths.
+        settings.libs_dir = tokio::fs::canonicalize(&settings.libs_dir).await?;
+        settings.work_dir = tokio::fs::canonicalize(&settings.work_dir).await?;
+        let libs_dir = &settings.libs_dir;
+        let installer = LibraryInstaller::new(libs_dir.clone());
+
+        let yt_dlp = libs_dir.join(yt_dlp::utils::find_executable("yt-dlp"));
+        if !yt_dlp.exists() {
+            info!("installing yt-dlp into {}", libs_dir.display());
+            installer
+                .install_youtube(None)
+                .await
+                .map_err(|error| anyhow!("cannot install yt-dlp: {error}"))?;
+            touch(&libs_dir.join(UPDATE_STAMP)).await;
+        }
+
+        let ffmpeg = libs_dir.join(yt_dlp::utils::find_executable("ffmpeg"));
+        let ffmpeg = if ffmpeg.exists() {
+            Some(ffmpeg)
+        } else {
+            info!("installing ffmpeg into {}", libs_dir.display());
+            match installer.install_ffmpeg(None).await {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    warn!("cannot install ffmpeg, some videos may fail: {error}");
+                    None
+                }
+            }
+        };
+
+        let gallery_dl = match install_gallery_dl(libs_dir).await {
+            Ok(path) => Some(path),
+            Err(error) => {
+                warn!("cannot install gallery-dl, photos are switched off: {error:#}");
+                None
+            }
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .user_agent("Mozilla/5.0")
+            .build()
+            .context("cannot set up the HTTP client")?;
+
+        let downloader = Arc::new(Self {
+            yt_dlp,
+            ffmpeg,
+            gallery_dl,
+            settings,
+            http,
+            slots: Semaphore::new(MAX_CONCURRENT_DOWNLOADS as usize),
+        });
+        downloader.keep_updated();
+        Ok(downloader)
+    }
+
+    /// Downloads what `url` shows: a video, or the photos of a post.
+    pub async fn download(&self, url: &Url) -> Result<Download, DownloadError> {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .context("the downloader is shut down")?;
+        let url = self.full_link(url).await;
+
+        // A link that says "photo" is not worth asking yt-dlp about.
+        let mut photo_problem = None;
+        if media_links::is_photo_post(&url) {
+            match self.photos(&url).await {
+                Ok(download) => return Ok(download),
+                Err(error) => photo_problem = Some(Problem::of(&error)),
+            }
+        }
+
+        let mut attempt = 1;
+        loop {
+            let error = match self.video(&url).await {
+                Err(DownloadError::Failed(error)) => error,
+                outcome => return outcome,
+            };
+            let mut problem = Problem::of(&error);
+
+            // No video may simply mean the post is made of photos.
+            if problem != Problem::RegionBlocked && photo_problem.is_none() {
+                match self.photos(&url).await {
+                    Ok(download) => return Ok(download),
+                    Err(error) => photo_problem = Some(Problem::of(&error)),
+                }
+            }
+            // What stopped the photos says more than "there is no video".
+            if let Some(blocker @ (Problem::RegionBlocked | Problem::LoginRequired)) = photo_problem
+                && problem == Problem::Other
+            {
+                problem = blocker;
+            }
+
+            match problem {
+                Problem::RegionBlocked => return self.around_region_block(&url).await,
+                Problem::LoginRequired => return Err(DownloadError::LoginRequired),
+                Problem::Transient if attempt < ATTEMPTS => {
+                    warn!(%url, attempt, "download failed, trying again: {error:#}");
+                    attempt += 1;
+                }
+                _ => return Err(DownloadError::Failed(error)),
+            }
+        }
+    }
+
+    /// Follows a `pin.it` short link to the pin: `yt-dlp` does not know them.
+    async fn full_link(&self, url: &Url) -> Url {
+        if url.host_str() != Some("pin.it") {
+            return url.clone();
+        }
+        let landed = async {
+            let response = self.http.get(url.clone()).send().await?;
+            anyhow::Ok(response.url().clone())
+        };
+        landed
+            .await
+            .ok()
+            .and_then(|landed| media_links::find(landed.as_str()).into_iter().next())
+            .unwrap_or_else(|| url.clone())
+    }
+
+    /// Downloads a video with `yt-dlp`, as an MP4 Telegram can play inline.
+    async fn video(&self, url: &Url) -> Result<Download, DownloadError> {
+        let dir = self.new_dir()?;
+        let output = run(
+            &self.yt_dlp,
+            self.yt_dlp_arguments(url, dir.path()),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+
+        // Yt-dlp skips a file it knows to be too large and still exits cleanly.
+        let Some((path, bytes)) = largest_file(dir.path()).await? else {
+            return Err(DownloadError::TooLarge);
+        };
+        if bytes > MAX_BYTES {
+            return Err(DownloadError::TooLarge);
+        }
+
+        let info: Info = output
+            .lines()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .unwrap_or_default();
+        let video = MediaFile {
+            path,
+            kind: FileKind::Video,
+            width: info.width.and_then(whole),
+            height: info.height.and_then(whole),
+            duration: info.duration.and_then(whole),
+        };
+        Ok(Download {
+            files: vec![video],
+            _dir: dir,
+        })
+    }
+
+    fn yt_dlp_arguments(&self, url: &Url, dir: &Path) -> Vec<String> {
+        let mut arguments: Vec<String> = [
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "--print-json",
+            "--socket-timeout",
+            "15",
+            "--max-filesize",
+            "50M",
+            // H.264 in MP4 plays inline in every Telegram client; HEVC does not.
+            "--format-sort",
+            "vcodec:h264,res:1080,ext:mp4:m4a",
+            "--remux-video",
+            "mp4",
+        ]
+        .map(String::from)
+        .into();
+
+        if let Some(ffmpeg) = &self.ffmpeg {
+            arguments.extend(["--ffmpeg-location".into(), path_string(ffmpeg)]);
+        }
+        if let Some(cookies) = &self.settings.cookies {
+            arguments.extend(["--cookies".into(), path_string(cookies)]);
+        }
+        arguments.extend([
+            "--output".into(),
+            path_string(&dir.join("video.%(ext)s")),
+            // Everything after `--` is an address, never an option.
+            "--".into(),
+            url.to_string(),
+        ]);
+        arguments
+    }
+
+    /// Downloads the photos of a post with `gallery-dl`.
+    async fn photos(&self, url: &Url) -> Result<Download> {
+        let gallery_dl = self
+            .gallery_dl
+            .as_ref()
+            .context("gallery-dl is not installed")?;
+        let dir = self.new_dir()?;
+        let outcome = run(
+            gallery_dl,
+            self.gallery_dl_arguments(url, dir.path()),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await;
+
+        // A post that failed half-way still has photos worth sending.
+        let files = media_files(dir.path()).await?;
+        if files.is_empty() {
+            outcome?;
+            bail!("gallery-dl found nothing to download");
+        }
+        Ok(Download { files, _dir: dir })
+    }
+
+    fn gallery_dl_arguments(&self, url: &Url, dir: &Path) -> Vec<String> {
+        let mut arguments: Vec<String> = [
+            "--config-ignore",
+            "--quiet",
+            // Keep the files in download order, which is the order of the post.
+            "--no-mtime",
+            "--filesize-max",
+            "50M",
+            // Videos are yt-dlp's job; a slideshow's soundtrack is not sent.
+            "-o",
+            "extractor.tiktok.videos=false",
+            "-o",
+            "extractor.tiktok.audio=false",
+            "-o",
+            "extractor.pinterest.videos=false",
+        ]
+        .map(String::from)
+        .into();
+
+        arguments.extend(["--range".into(), format!("1-{MAX_FILES}")]);
+        if let Some(cookies) = &self.settings.cookies {
+            arguments.extend(["--cookies".into(), path_string(cookies)]);
+        }
+        arguments.extend([
+            "--directory".into(),
+            path_string(dir),
+            "--".into(),
+            url.to_string(),
+        ]);
+        arguments
+    }
+
+    /// The last resort for a `TikTok` post the bot's own region may not see.
+    async fn around_region_block(&self, url: &Url) -> Result<Download, DownloadError> {
+        if !self.settings.third_party_fallback || !media_links::is_tiktok(url) {
+            return Err(DownloadError::RegionBlocked);
+        }
+        self.via_third_party(url).await.map_err(|error| {
+            warn!(%url, "the third-party fallback failed: {error:#}");
+            DownloadError::RegionBlocked
+        })
+    }
+
+    async fn via_third_party(&self, url: &Url) -> Result<Download> {
+        let request =
+            Url::parse_with_params(THIRD_PARTY_API, [("url", url.as_str()), ("hd", "1")])?;
+        let body = self
+            .http
+            .get(request)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let reply: ThirdPartyReply = serde_json::from_slice(&body)?;
+        ensure!(reply.code == 0, "the service answered: {}", reply.msg);
+        let post = reply.data.context("the service sent no data")?;
+
+        let dir = self.new_dir()?;
+        let mut files = Vec::new();
+        let images = post.images.unwrap_or_default();
+        if images.is_empty() {
+            let path = dir.path().join("video.mp4");
+            let link = post.play.context("the service sent no video")?;
+            self.fetch(&link, &path, MAX_BYTES).await?;
+            files.push(MediaFile {
+                path,
+                kind: FileKind::Video,
+                width: None,
+                height: None,
+                duration: post.duration.and_then(whole),
+            });
+        }
+        for (index, link) in images.iter().take(MAX_FILES).enumerate() {
+            let path = dir.path().join(format!("{index:03}.jpg"));
+            self.fetch(link, &path, MAX_PHOTO_BYTES).await?;
+            files.push(MediaFile::plain(path, FileKind::Photo));
+        }
+        Ok(Download { files, _dir: dir })
+    }
+
+    /// Saves the file behind `link`, which came from an outside service and is
+    /// trusted accordingly: it must be a public HTTPS address of a sane size.
+    async fn fetch(&self, link: &str, path: &Path, limit: u64) -> Result<()> {
+        let link = Url::parse(link)?;
+        let public = link.scheme() == "https" && matches!(link.host(), Some(url::Host::Domain(_)));
+        ensure!(public, "refusing to fetch {link}");
+
+        let mut response = self.http.get(link).send().await?.error_for_status()?;
+        let mut file = tokio::fs::File::create(path).await?;
+        let mut written = 0;
+        while let Some(chunk) = response.chunk().await? {
+            written += chunk.len() as u64;
+            ensure!(written <= limit, "the file is larger than {limit} bytes");
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        Ok(())
+    }
+
+    fn new_dir(&self) -> Result<TempDir> {
+        tempfile::Builder::new()
+            .prefix("dl-")
+            .tempdir_in(&self.settings.work_dir)
+            .context("cannot create a download folder")
+    }
+
+    /// Updates the tools in the background once a day, for as long as the bot runs.
+    fn keep_updated(self: &Arc<Self>) {
+        let downloader = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                downloader.update_if_stale().await;
+                tokio::time::sleep(UPDATE_CHECK_EVERY).await;
+            }
+        });
+    }
+
+    async fn update_if_stale(&self) {
+        let stamp = self.settings.libs_dir.join(UPDATE_STAMP);
+        let fresh = tokio::fs::metadata(&stamp)
+            .await
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|updated| elapsed_since(updated) < UPDATE_EVERY);
+        if fresh {
+            return;
+        }
+
+        // Hold every slot: a tool must not be replaced under a running download.
+        let Ok(_all_slots) = self.slots.acquire_many(MAX_CONCURRENT_DOWNLOADS).await else {
+            return;
+        };
+        match run(&self.yt_dlp, ["--update"], INSTALL_TIMEOUT).await {
+            Ok(output) => info!(
+                "yt-dlp update check: {}",
+                output.lines().last().unwrap_or_default()
+            ),
+            Err(error) => warn!("yt-dlp update failed: {error:#}"),
+        }
+        if let Some(gallery_dl) = &self.gallery_dl
+            && let Some(bin_dir) = gallery_dl.parent()
+            && let Err(error) = pip_install(bin_dir, &["--upgrade", "gallery-dl"]).await
+        {
+            warn!("gallery-dl update failed: {error:#}");
+        }
+        // Stamped even after a failure, so a broken update is not retried every hour.
+        touch(&stamp).await;
+    }
+}
+
+impl MediaFile {
+    fn plain(path: PathBuf, kind: FileKind) -> Self {
+        Self {
+            path,
+            kind,
+            width: None,
+            height: None,
+            duration: None,
+        }
+    }
+}
+
+impl FileKind {
+    fn of(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "jpg" | "jpeg" | "png" | "webp" => Some(Self::Photo),
+            "mp4" | "mov" | "m4v" | "webm" => Some(Self::Video),
+            "gif" => Some(Self::Animation),
+            _ => None,
+        }
+    }
+
+    fn max_bytes(self) -> u64 {
+        match self {
+            Self::Photo => MAX_PHOTO_BYTES,
+            Self::Video | Self::Animation => MAX_BYTES,
+        }
+    }
+}
+
+impl Problem {
+    fn of(error: &anyhow::Error) -> Self {
+        Self::of_message(&format!("{error:#}"))
+    }
+
+    fn of_message(message: &str) -> Self {
+        const REGION_BLOCKED: [&str; 2] = ["status code 10231", "region locked"];
+        const LOGIN_REQUIRED: [&str; 5] = [
+            "401 unauthorized",
+            "login required",
+            "requiring login",
+            "log in for access",
+            "you do not have permission",
+        ];
+        const TRANSIENT: [&str; 7] = [
+            "could not resolve host",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "curl: (",
+            "http error 5",
+        ];
+
+        let message = message.to_ascii_lowercase();
+        let says = |markers: &[&str]| markers.iter().any(|marker| message.contains(marker));
+        if says(&REGION_BLOCKED) {
+            Self::RegionBlocked
+        } else if says(&LOGIN_REQUIRED) {
+            Self::LoginRequired
+        } else if says(&TRANSIENT) {
+            Self::Transient
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Puts `gallery-dl` into its own Python environment under `libs_dir`.
+async fn install_gallery_dl(libs_dir: &Path) -> Result<PathBuf> {
+    let home = libs_dir.join("gallery-dl");
+    let bin_dir = home.join(if cfg!(windows) { "Scripts" } else { "bin" });
+    let gallery_dl = bin_dir.join(yt_dlp::utils::find_executable("gallery-dl"));
+    if gallery_dl.exists() {
+        return Ok(gallery_dl);
+    }
+
+    info!("installing gallery-dl into {}", home.display());
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    run(
+        python,
+        ["-m".into(), "venv".into(), path_string(&home)],
+        INSTALL_TIMEOUT,
+    )
+    .await
+    .context("Python 3 is needed for gallery-dl")?;
+    pip_install(&bin_dir, &["gallery-dl"]).await?;
+    ensure!(
+        gallery_dl.exists(),
+        "pip did not produce {}",
+        gallery_dl.display()
+    );
+    Ok(gallery_dl)
+}
+
+async fn pip_install(bin_dir: &Path, what: &[&str]) -> Result<()> {
+    let python = bin_dir.join(yt_dlp::utils::find_executable("python"));
+    let mut arguments = vec![
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+    ];
+    arguments.extend(what);
+    run(python, arguments, INSTALL_TIMEOUT).await.map(drop)
+}
+
+/// Runs a program to the end and returns what it printed.
+async fn run<I, S>(program: impl Into<PathBuf>, arguments: I, timeout: Duration) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let program = program.into();
+    let name = program.file_name().map_or_else(
+        || "program".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let output = Executor::new(program, arguments, timeout)
+        .execute()
+        .await
+        .map_err(|error| anyhow!("{name} failed: {error}"))?;
+    Ok(output.stdout)
+}
+
+/// The biggest finished file in `dir` and its size: the video, as opposed to
+/// leftovers such as `.part` files.
+async fn largest_file(dir: &Path) -> Result<Option<(PathBuf, u64)>> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let mut largest: Option<(PathBuf, u64)> = None;
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let metadata = entry.metadata().await?;
+        let unfinished = path
+            .extension()
+            .is_some_and(|ext| ext == "part" || ext == "ytdl");
+        if !metadata.is_file() || unfinished {
+            continue;
+        }
+        if largest
+            .as_ref()
+            .is_none_or(|(_, bytes)| metadata.len() > *bytes)
+        {
+            largest = Some((path, metadata.len()));
+        }
+    }
+    Ok(largest)
+}
+
+/// The photos, videos and animations in `dir` that Telegram will accept, in the
+/// order they were downloaded.
+async fn media_files(dir: &Path) -> Result<Vec<MediaFile>> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let mut found = Vec::new();
+
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let metadata = entry.metadata().await?;
+        let Some(kind) = FileKind::of(&path).filter(|_| metadata.is_file()) else {
+            continue;
+        };
+        if metadata.len() == 0 || metadata.len() > kind.max_bytes() {
+            warn!("leaving out {}: {} bytes", path.display(), metadata.len());
+            continue;
+        }
+        found.push((metadata.modified()?, path, kind));
+    }
+
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    Ok(found
+        .into_iter()
+        .take(MAX_FILES)
+        .map(|(_, path, kind)| MediaFile::plain(path, kind))
+        .collect())
+}
+
+/// Creates the file or moves its modification time to now.
+async fn touch(path: &Path) {
+    if let Err(error) = tokio::fs::write(path, b"").await {
+        warn!("cannot write {}: {error}", path.display());
+    }
+}
+
+fn elapsed_since(time: SystemTime) -> Duration {
+    SystemTime::now().duration_since(time).unwrap_or_default()
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Rounds a positive, finite number from the metadata to a whole one.
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole(value: f64) -> Option<u32> {
+    (value.is_finite() && value >= 1.0 && value <= f64::from(u32::MAX))
+        .then(|| value.round() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{FileKind, Info, Problem, ThirdPartyReply, largest_file, media_files, whole};
+
+    #[test]
+    fn metadata_numbers_are_rounded_and_nonsense_is_dropped() {
+        assert_eq!(whole(21.4), Some(21));
+        assert_eq!(whole(1280.0), Some(1280));
+        assert_eq!(whole(0.0), None);
+        assert_eq!(whole(-5.0), None);
+        assert_eq!(whole(f64::NAN), None);
+    }
+
+    #[test]
+    fn metadata_is_read_from_yt_dlp_json() {
+        let json = r#"{"id":"1","width":576,"height":1024,"duration":21.03,"title":"x"}"#;
+        let info: Info = serde_json::from_str(json).unwrap();
+        assert_eq!(info.width.and_then(whole), Some(576));
+        assert_eq!(info.height.and_then(whole), Some(1024));
+        assert_eq!(info.duration.and_then(whole), Some(21));
+
+        let sparse: Info = serde_json::from_str(r#"{"id":"1","duration":null}"#).unwrap();
+        assert_eq!(sparse.duration.and_then(whole), None);
+    }
+
+    #[test]
+    fn failures_are_told_apart_by_their_message() {
+        let problem = Problem::of_message;
+        assert_eq!(
+            problem("ERROR: [TikTok] 77: Video not available, status code 10231; please report"),
+            Problem::RegionBlocked
+        );
+        assert_eq!(
+            problem("[tiktok][error] https://…: Region locked - Try downloading with a VPN"),
+            Problem::RegionBlocked
+        );
+        assert_eq!(
+            problem("Failed to perform, curl: (6) Could not resolve host: www.tiktok.com"),
+            Problem::Transient
+        );
+        assert_eq!(
+            problem("HTTP Error 503: Service Unavailable"),
+            Problem::Transient
+        );
+        assert_eq!(
+            problem("[instagram][error] HttpError: '401 Unauthorized' for 'https://…'"),
+            Problem::LoginRequired
+        );
+        assert_eq!(
+            problem("ERROR: [TikTok] 1: You do not have permission to view this post. Log into"),
+            Problem::LoginRequired
+        );
+        assert_eq!(problem("ERROR: Unsupported URL: https://…"), Problem::Other);
+        assert_eq!(problem("There is no video in this post"), Problem::Other);
+        assert_eq!(problem("HTTP Error 404: Not Found"), Problem::Other);
+    }
+
+    #[test]
+    fn files_are_sorted_into_kinds_by_extension() {
+        let kind = |name: &str| FileKind::of(Path::new(name));
+        assert_eq!(kind("a.jpg"), Some(FileKind::Photo));
+        assert_eq!(kind("a.WEBP"), Some(FileKind::Photo));
+        assert_eq!(kind("a.mp4"), Some(FileKind::Video));
+        assert_eq!(kind("a.gif"), Some(FileKind::Animation));
+        assert_eq!(kind("a.mp3"), None);
+        assert_eq!(kind("a.jpg.part"), None);
+        assert_eq!(kind("noextension"), None);
+    }
+
+    #[test]
+    fn third_party_replies_are_parsed() {
+        let video = r#"{"code":0,"msg":"success","data":{"play":"https://cdn.example/v.mp4","images":null,"duration":11}}"#;
+        let reply: ThirdPartyReply = serde_json::from_str(video).unwrap();
+        let post = reply.data.unwrap();
+        assert_eq!(reply.code, 0);
+        assert_eq!(post.play.as_deref(), Some("https://cdn.example/v.mp4"));
+        assert!(post.images.is_none());
+
+        let refused = r#"{"code":-1,"msg":"Url parsing is failed!"}"#;
+        let reply: ThirdPartyReply = serde_json::from_str(refused).unwrap();
+        assert_eq!(reply.code, -1);
+        assert!(reply.data.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_finished_video_is_picked_over_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(largest_file(dir.path()).await.unwrap().is_none());
+
+        std::fs::write(dir.path().join("video.mp4"), vec![0; 10]).unwrap();
+        std::fs::write(dir.path().join("video.f1.mp4.part"), vec![0; 500]).unwrap();
+        std::fs::write(dir.path().join("video.info"), vec![0; 3]).unwrap();
+
+        let (path, bytes) = largest_file(dir.path()).await.unwrap().unwrap();
+        assert_eq!(path.file_name().unwrap(), "video.mp4");
+        assert_eq!(bytes, 10);
+    }
+
+    #[tokio::test]
+    async fn only_sendable_media_is_collected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("1.jpg", 5),
+            ("2.png", 5),
+            ("sound.mp3", 5),
+            ("empty.jpg", 0),
+            ("3.gif", 5),
+        ] {
+            std::fs::write(dir.path().join(name), vec![0; bytes]).unwrap();
+        }
+
+        let files = media_files(dir.path()).await.unwrap();
+        let mut names: Vec<_> = files
+            .iter()
+            .map(|file| file.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["1.jpg", "2.png", "3.gif"]);
+    }
+}

@@ -1,88 +1,73 @@
-# Ultra Telegram Tag Bot 🤖
+# Ultra Potuzhniy Bot 🤖
 
-A powerful Telegram bot that helps manage group conversations by providing advanced member tagging functionality with customizable messages.
+<img src="assets/avatar.png" alt="Bot avatar" width="160" align="right">
+
+A fast multitool Telegram bot for group chats, written in Rust. It tags everyone,
+turns TikTok, Instagram and Pinterest links into videos and photos, and removes
+reply keyboards other bots leave behind.
+
+This is a rewrite of the original Node.js bot; the old code is in the git history.
 
 ## Features ✨
 
-- **Tag All Members**: Easily mention all group members with a single command
-- **Custom Tag Messages**: Set custom text, audio, video, photo, document, GIFs, or stickers for tagging
-- **Smart Chunking**: Automatically splits large member lists into manageable messages
-- **Custom Emoji Support**: Handles custom Telegram emojis in messages
-- **Supergroup Support**: Works in both regular groups and supergroups
-- **Firebase Integration**: Persistent storage for group settings
+- **Tag all members** with one command, with a custom tag message: text, photo,
+  video, GIF, sticker, audio, voice, video note or document
+- **Media downloads**: paste a link and the bot answers with the video or photos
+  - TikTok videos and photo posts
+  - Instagram reels and videos (photo posts need a login, see below)
+  - Pinterest pins, including `pin.it` short links
+- **Keyboard removal**: clears a reply keyboard stuck in the chat
+- Works in groups, supergroups and forum topics
 
 ## Commands 📋
 
-- `/tag_all` - Tag all group members with the configured message
-- `/tag_all_without_msg` - Tag all members without displaying the configured message
-- `/set_tag_msg` - Update the tagging message (text, audio, video, photo, document, GIF or sticker)
-- `/about` - Display information about the bot and its author
+| Command | What it does |
+|---|---|
+| `/tag_all` | Tag everyone, with the saved tag message |
+| `/tag_all_without_msg` | Tag everyone, without the tag message |
+| `/set_tag_msg` | Set the tag message (reply to a message, or send it to the bot privately) |
+| `/dl <link>` | Download the video or photos behind a link |
+| `/rmkb` | Remove a reply keyboard left by another bot |
+| `/about` | About the bot |
+
+Links pasted into a chat are picked up without `/dl` when the bot can see ordinary
+messages: make it an admin, or turn off privacy mode in @BotFather.
 
 ## Setup 🛠️
 
-### Prerequisites
+You need [Rust](https://rustup.rs) and, for photo downloads, Python 3.
 
-- Node.js (v14 or higher)
-- npm or yarn
-- Firebase account
-- Telegram Bot Token
-- Telegram API credentials
-
-### Environment Variables
-
-Create a `.env` file in the root directory with the following variables:
-
-```env
-# Telegram Configuration
-BOT_TOKEN=your_bot_token
-API_ID=your_api_id
-API_HASH=your_api_hash
-
-# Firebase Configuration
-FIREBASE_API_KEY=your_firebase_api_key
-FIREBASE_AUTH_DOMAIN=your_firebase_auth_domain
-FIREBASE_PROJECT_ID=your_firebase_project_id
-FIREBASE_STORAGE_BUCKET=your_firebase_storage_bucket
-FIREBASE_MESSAGING_SENDER_ID=your_firebase_sender_id
-FIREBASE_APP_ID=your_firebase_app_id
-FIREBASE_MEASUREMENT_ID=your_firebase_measurement_id
+```sh
+cp .env.example .env    # then fill in BOT_TOKEN
+cargo build --release
+./target/release/ultra-potuzhniy-bot
 ```
 
-### Installation
+On first start the bot downloads its own `yt-dlp`, `ffmpeg` and `gallery-dl` into
+`libs/` and keeps them updated daily. Nothing is installed system-wide.
 
-1. Clone the repository:
-```bash
-git clone https://github.com/yourusername/ultra-telegram-bot.git
-cd ultra-telegram-bot
+### Settings (`.env`)
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `BOT_TOKEN` | yes | Token from @BotFather |
+| `API_ID`, `API_HASH` | for tagging | From [my.telegram.org](https://my.telegram.org); needed to list group members |
+| `DATA_DIR` | no | Where the database and sessions live (default `data`) |
+| `LIBS_DIR` | no | Where the download tools live (default `libs`) |
+| `COOKIES_FILE` | no | A `cookies.txt` of a logged-in browser session; Instagram photo posts need one |
+| `THIRD_PARTY_FALLBACK` | no | Set to `1` to fetch TikTok posts blocked in the bot's region through tikwm.com, which then sees the links |
+
+`.env`, `data/` and `libs/` are git-ignored: the token never goes into the repository.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
 ```
 
-2. Install dependencies:
-```bash
-npm install
-```
+Set `RUST_LOG=info,ultra_potuzhniy_bot=debug` to see each handled message in the log.
 
-3. Start the bot:
-```bash
-npm start
-```
+## License
 
-## Usage 💡
-
-1. Add the bot to your Telegram group
-2. Grant administrator privileges to the bot
-3. Use `/set_tag_msg` to configure your custom tagging message
-4. Use `/tag_all` to mention all group members
-
-### Setting Custom Tag Messages
-
-1. **Reply Message**: Simply reply to any message with `/set_tag_msg`
-2. **Private Message**: Use `/set_tag_msg` and send your message to the bot privately
-
-## License 📝
-
-This project is licensed under the GNU GENERAL PUBLIC License - see the [LICENSE](LICENSE) file for details.
-
-## Author ✍️
-
-- **Author**: Telegram: @v_hlumak
-- **GitHub**: [Hlumak](https://github.com/hlumak938)
+GPL-3.0, see [LICENSE](LICENSE).
