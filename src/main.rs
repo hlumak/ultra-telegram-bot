@@ -160,7 +160,12 @@ async fn start(config: &Config) -> Result<App> {
 async fn poll(app: &Arc<App>) {
     let mut params = GetUpdatesParams::builder()
         .timeout(LONG_POLL_SECS)
-        .allowed_updates(vec![AllowedUpdate::Message, AllowedUpdate::CallbackQuery])
+        .allowed_updates(vec![
+            AllowedUpdate::Message,
+            AllowedUpdate::CallbackQuery,
+            // Being removed from a group is only told reliably this way.
+            AllowedUpdate::MyChatMember,
+        ])
         .maybe_offset(offset_past_backlog(&app.bot).await)
         .build();
     let mut handlers = JoinSet::new();
@@ -194,6 +199,9 @@ async fn poll(app: &Arc<App>) {
                 }
                 UpdateContent::CallbackQuery(query) => {
                     handlers.spawn(async move { app.handle_callback(*query).await });
+                }
+                UpdateContent::MyChatMember(update) => {
+                    handlers.spawn(async move { app.handle_membership(update).await });
                 }
                 _ => {}
             }

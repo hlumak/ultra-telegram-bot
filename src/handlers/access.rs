@@ -7,8 +7,8 @@ use frankenstein::methods::{
     AnswerCallbackQueryParams, EditMessageTextParams, LeaveChatParams, SendMessageParams,
 };
 use frankenstein::types::{
-    ButtonStyle, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
-    MaybeInaccessibleMessage, Message, ReplyMarkup, User,
+    ButtonStyle, CallbackQuery, ChatMember, ChatMemberUpdated, ChatType, InlineKeyboardButton,
+    InlineKeyboardMarkup, MaybeInaccessibleMessage, Message, ReplyMarkup, User,
 };
 use frankenstein::{AsyncTelegramApi, ParseMode};
 use tracing::{info, warn};
@@ -33,6 +33,13 @@ pub async fn admit(app: &App, message: &Message) -> Result<bool> {
     }
     if !private && !is_group(message) {
         return Ok(false);
+    }
+    // Someone who ran `/set_tag_msg` in an allowed group was asked to send
+    // the new message here: that is the group using the bot, not a stranger.
+    let owes_tag_message =
+        (message.from.as_ref()).is_some_and(|user| app.pending_tag_setups().contains_key(&user.id));
+    if private && owes_tag_message {
+        return Ok(true);
     }
 
     if (message.left_chat_member.as_ref()).is_some_and(|user| user.id == app.bot_id) {
@@ -72,6 +79,24 @@ pub async fn admit(app: &App, message: &Message) -> Result<bool> {
             Ok(false)
         }
     }
+}
+
+/// The bot's own membership in a chat changed. A group that removed the bot
+/// loses its place on the list, so whoever adds the bot again asks again.
+/// Telegram always tells this, unlike the message about a member leaving.
+pub async fn membership(app: &App, update: &ChatMemberUpdated) -> Result<()> {
+    let group = matches!(
+        update.chat.type_field,
+        ChatType::Group | ChatType::Supergroup
+    );
+    let gone = matches!(
+        update.new_chat_member,
+        ChatMember::Left(_) | ChatMember::Kicked(_)
+    );
+    if app.admin_id.is_some() && group && gone && app.store.forget_access(update.chat.id).await? {
+        info!(chat = update.chat.id, "removed from a group: forgot it");
+    }
+    Ok(())
 }
 
 /// The buttons the owner decides with. `origin` says where they are shown:
@@ -319,7 +344,7 @@ fn name_of(user: &User) -> String {
 
 #[cfg(test)]
 mod tests {
-    use frankenstein::types::{CallbackQuery, Message};
+    use frankenstein::types::{CallbackQuery, ChatMemberUpdated, Message};
 
     use super::{Action, Press};
     use crate::store::Status;
@@ -891,5 +916,117 @@ mod tests {
         let requests = telegram.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(method(&requests[0]), "deleteMessage");
+    }
+
+    #[tokio::test]
+    async fn a_member_of_an_allowed_group_can_send_its_tag_message_privately() {
+        let telegram = serve(vec![SENT, SENT, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+        // What `/set_tag_msg` in the group leaves behind.
+        app.pending_tag_setups().insert(5, -100);
+
+        app.handle(private_message("Збираємось о сьомій")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(body(&requests[0])["chat_id"], 5);
+        assert_eq!(body(&requests[0])["text"], texts::TAG_MESSAGE_UPDATED);
+        assert!(app.store.tag_message(-100).await.unwrap().is_some());
+        assert_eq!(app.store.access(5).await.unwrap(), None, "not a request");
+    }
+
+    #[tokio::test]
+    async fn once_the_tag_message_is_sent_the_member_is_a_stranger_again() {
+        let telegram = serve(vec![SENT, SENT, SENT, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+        app.pending_tag_setups().insert(5, -100);
+
+        app.handle(private_message("Збираємось о сьомій")).await;
+        app.handle(private_message("/about")).await;
+
+        let sent: Vec<_> = telegram.requests().iter().map(|r| body(r)).collect();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["text"], texts::TAG_MESSAGE_UPDATED);
+        assert!(sent.iter().all(|sent| sent["text"] != texts::ABOUT));
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Pending);
+    }
+
+    /// The bot's membership in `chat` changing from "member" to `now`, which
+    /// is how Telegram describes a member: `"status":"left"` and so on.
+    fn membership(chat: &str, now: &str) -> ChatMemberUpdated {
+        serde_json::from_str(&format!(
+            r#"{{"chat":{chat},"date":1700000000,
+                "from":{{"id":5,"is_bot":false,"first_name":"Ann"}},
+                "old_chat_member":{{"status":"member","user":{THE_BOT}}},
+                "new_chat_member":{{{now},"user":{THE_BOT}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_group_that_removes_the_bot_is_forgotten() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+        allow(&app, -200, "Other").await;
+
+        app.handle_membership(membership(GROUP, r#""status":"left""#))
+            .await;
+
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+        assert!(app.store.access(-200).await.unwrap().is_some());
+        assert_eq!(telegram.requests(), NOTHING);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_bans_the_bot_is_forgotten() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+
+        app.handle_membership(membership(GROUP, r#""status":"kicked","until_date":0"#))
+            .await;
+
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_keeps_the_bot_keeps_its_access() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+
+        app.handle_membership(membership(GROUP, r#""status":"member""#))
+            .await;
+
+        assert!(app.store.access(-100).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_person_who_blocks_the_bot_keeps_their_place_on_the_list() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(5, "Ann").await.unwrap();
+        app.store.set_access(5, Status::Denied).await.unwrap();
+        let chat = r#"{"id":5,"type":"private","first_name":"Ann"}"#;
+
+        app.handle_membership(membership(chat, r#""status":"kicked","until_date":0"#))
+            .await;
+
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(
+            access.status,
+            Status::Denied,
+            "blocking is not a way back in"
+        );
     }
 }

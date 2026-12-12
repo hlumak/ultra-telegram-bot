@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use anyhow::Result;
-use frankenstein::types::{CallbackQuery, Message};
+use frankenstein::types::{CallbackQuery, ChatMemberUpdated, Message};
 use tracing::{debug, error};
 
 use crate::command::Command;
@@ -80,6 +80,16 @@ impl App {
                 chat = message.chat.id,
                 "handling a message failed: {error:#}"
             ),
+        }
+    }
+
+    /// Handles a change of the bot's own membership in a chat.
+    pub async fn handle_membership(&self, update: ChatMemberUpdated) {
+        if let Err(error) = access::membership(self, &update).await {
+            error!(
+                chat = update.chat.id,
+                "handling a membership change failed: {error:#}"
+            );
         }
     }
 
