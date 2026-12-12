@@ -30,6 +30,8 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 - **Quote stickers**: answer a message with `/q` and the bot draws it as a sticker,
   with the author's photo and name
   - `/q 3` takes the two messages after it as well, `/q -3` the two before it
+  - `/q 3 2` takes three and leaves the second out: any numbers after the first
+    are positions to skip, counted from the top
   - The name is followed by the author's emoji status and by their tag in the group
   - `/qs` saves a sticker to the group's own sticker pack, `/qd` removes it
 - **Games of chance**, typed as ordinary messages (Russian spellings work too)
@@ -54,7 +56,7 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 | `/set_tag_msg` | Set the tag message (reply to a message, or send it to the bot privately) |
 | `/dl <link>` | Download the video or photos behind a link |
 | `/music <name>` | Find a song by name and send it as audio |
-| `/q [n]` | Make a quote sticker of the message replied to; `n` adds its neighbors (up to 10) |
+| `/q [n] [skip…]` | Make a quote sticker of the message replied to; `n` adds its neighbors (up to 10), the numbers after it leave messages out |
 | `/qs [emoji]` | Save the quote sticker replied to into the group's sticker pack |
 | `/qd` | Remove the sticker replied to from the group's sticker pack |
 | `/leave_join_random` | Step out of the games of chance, or back in |

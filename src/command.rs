@@ -137,6 +137,7 @@ mod tests {
             Some(Command::ToggleGames)
         );
         assert_eq!(Command::parse("/q 3", BOT), Some(Command::Quote));
+        assert_eq!(Command::parse("/q 3 2", BOT), Some(Command::Quote));
         assert_eq!(Command::parse("/qs 💜", BOT), Some(Command::SaveQuote));
         assert_eq!(Command::parse("/qd", BOT), Some(Command::DropQuote));
     }

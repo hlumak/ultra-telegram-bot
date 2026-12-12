@@ -52,11 +52,27 @@ pub async fn make(app: &App, message: &Message) -> Result<()> {
         return Ok(reply_text(&app.bot, message, texts::QUOTE_USAGE).await?);
     };
 
-    let mut messages = vec![(replied.message_id, said(replied))];
-    let span = span(text_of(message));
-    if span != 1 {
-        messages.extend(neighbors(app, message, replied.message_id, span).await);
+    let command = text_of(message);
+    let ids = chosen(
+        replied.message_id,
+        span(command),
+        &left_out(command),
+        message.message_id,
+    );
+    let mut messages = Vec::with_capacity(ids.len());
+    if ids.contains(&replied.message_id) {
+        messages.push((replied.message_id, said(replied)));
+    }
+    let others: Vec<i32> = ids
+        .into_iter()
+        .filter(|id| *id != replied.message_id)
+        .collect();
+    if !others.is_empty() {
+        messages.extend(neighbors(app, message, &others).await);
         messages.sort_by_key(|(id, _)| *id);
+    }
+    if messages.is_empty() {
+        return Ok(reply_text(&app.bot, message, texts::QUOTE_USAGE).await?);
     }
 
     let count = messages.len();
@@ -165,19 +181,15 @@ pub async fn drop_saved(app: &App, message: &Message) -> Result<()> {
     Ok(reply_text(&app.bot, message, text).await?)
 }
 
-/// The messages next to the one replied to that the `span` takes in. The Bot
-/// API cannot fetch a message by its id, so this takes the bot's other
+/// The messages with these `ids`, which stand next to the one replied to.
+/// The Bot API cannot fetch a message by its id, so this takes the bot's other
 /// connection, and a supergroup: elsewhere ids are not the chat's own.
-async fn neighbors(app: &App, message: &Message, replied: i32, span: i32) -> Vec<(i32, Said)> {
+async fn neighbors(app: &App, message: &Message, ids: &[i32]) -> Vec<(i32, Said)> {
     let (Some(members), ChatType::Supergroup) = (&app.members, message.chat.type_field) else {
         return Vec::new();
     };
-    let ids = around(replied, span, message.message_id);
-    if ids.is_empty() {
-        return Vec::new();
-    }
 
-    match members.messages(message.chat.id, &ids).await {
+    match members.messages(message.chat.id, ids).await {
         Ok(found) => found
             .into_iter()
             .map(|found| {
@@ -359,16 +371,29 @@ fn span(command: &str) -> i32 {
     }
 }
 
-/// The ids of the other messages a `span` takes in, around the one `replied`
-/// to and never reaching the `command` itself.
-fn around(replied: i32, span: i32, command: i32) -> Vec<i32> {
+/// The positions `/q` asks to leave out: every number after the span, as
+/// written. "/q 5 2 4" is five messages without the second and the fourth.
+fn left_out(command: &str) -> Vec<usize> {
+    command
+        .split_whitespace()
+        .skip(2)
+        .filter_map(|word| word.parse::<usize>().ok())
+        .filter(|position| *position > 0)
+        .collect()
+}
+
+/// The ids of the messages a `span` takes in from the one `replied` to, from
+/// the top down, without those whose place, counted from one, is `left_out`,
+/// and never reaching the `command` itself.
+fn chosen(replied: i32, span: i32, left_out: &[usize], command: i32) -> Vec<i32> {
     let others = span.abs() - 1;
-    let ids = if span > 0 {
-        replied + 1..=replied + others
-    } else {
-        replied - others..=replied - 1
-    };
-    ids.filter(|id| (1..command).contains(id)).collect()
+    let first = if span > 0 { replied } else { replied - others };
+    (first..=first + others)
+        .enumerate()
+        .filter(|(place, _)| !left_out.contains(&(place + 1)))
+        .map(|(_, id)| id)
+        .filter(|id| (1..command).contains(id))
+        .collect()
 }
 
 /// What `message` says and who says it. A forwarded message is quoted as its
@@ -501,7 +526,7 @@ fn emoji(command: &str) -> &str {
 mod tests {
     use frankenstein::types::Message;
 
-    use super::{Said, around, emoji, pack_name, pack_title, said, span};
+    use super::{Said, chosen, emoji, left_out, pack_name, pack_title, said, span};
     use crate::store::Pack;
     use crate::testing::{
         DONE, SENT, app, body, group_message, group_reply, method, private_message, serve,
@@ -573,12 +598,34 @@ mod tests {
     }
 
     #[test]
-    fn a_span_reaches_forward_or_back_but_never_to_the_command() {
-        assert_eq!(around(50, 1, 60), [] as [i32; 0]);
-        assert_eq!(around(50, 3, 60), [51, 52]);
-        assert_eq!(around(50, -3, 60), [48, 49]);
-        assert_eq!(around(58, 5, 60), [59], "the command is not quoted");
-        assert_eq!(around(2, -5, 60), [1], "ids start at one");
+    fn the_numbers_after_the_span_are_positions_to_leave_out() {
+        assert_eq!(left_out("/q 3 2"), [2]);
+        assert_eq!(left_out("/q 5 2 4"), [2, 4]);
+        assert_eq!(left_out("/q 3"), [] as [usize; 0]);
+        assert_eq!(left_out("/q"), [] as [usize; 0]);
+        assert_eq!(left_out("/q 3 2 2 9 -1 abc 0"), [2, 2, 9]);
+    }
+
+    #[test]
+    fn a_span_reaches_forward_or_back_without_what_is_left_out() {
+        assert_eq!(chosen(50, 1, &[], 60), [50]);
+        assert_eq!(chosen(50, 3, &[], 60), [50, 51, 52]);
+        assert_eq!(chosen(50, -3, &[], 60), [48, 49, 50]);
+        assert_eq!(chosen(50, 3, &[2], 60), [50, 52]);
+        assert_eq!(
+            chosen(50, -3, &[1], 60),
+            [49, 50],
+            "positions count from the top"
+        );
+        assert_eq!(chosen(50, 5, &[2, 4], 60), [50, 52, 54]);
+        assert_eq!(chosen(50, 3, &[2, 2, 9], 60), [50, 52], "junk is ignored");
+        assert_eq!(
+            chosen(58, 5, &[], 60),
+            [58, 59],
+            "the command is not quoted"
+        );
+        assert_eq!(chosen(2, -5, &[], 60), [1, 2], "ids start at one");
+        assert_eq!(chosen(50, 1, &[1], 60), [] as [i32; 0]);
     }
 
     #[test]
@@ -833,6 +880,33 @@ mod tests {
         let requests = telegram.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(body(&requests[0])["text"], texts::QUOTE_USAGE);
+    }
+
+    #[tokio::test]
+    async fn leaving_out_every_message_answers_with_the_usage() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q 1 1", &from_bob("привіт"))).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "sendMessage");
+        assert_eq!(body(&requests[0])["text"], texts::QUOTE_USAGE);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_not_left_out_is_still_quoted() {
+        let telegram = serve(vec![NO_PHOTOS, NO_STATUS, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q 3 2", &from_bob("привіт"))).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[2]), "sendSticker");
     }
 
     #[tokio::test]
