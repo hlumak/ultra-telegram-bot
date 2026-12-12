@@ -12,7 +12,7 @@ use grammers_client::peer::Peer;
 use grammers_client::sender::SenderPoolFatHandle;
 use grammers_client::session::storages::SqliteSession;
 use grammers_client::session::types::{PeerId, PeerKind, PeerRef};
-use grammers_client::{Client, SenderPool};
+use grammers_client::{Client, SenderPool, tl};
 use tokio::task::JoinHandle;
 use tracing::info;
 
@@ -27,6 +27,8 @@ pub struct Fetched {
     pub name: String,
     /// The sender's account, if the sender is a person or a bot.
     pub user: Option<u64>,
+    /// The tag the sender carries in the group, or their title as an admin.
+    pub tag: Option<String>,
     pub text: String,
 }
 
@@ -121,11 +123,16 @@ impl Members {
                     Some(other) => (other.name().unwrap_or_default().to_owned(), None),
                     None => (String::new(), None),
                 };
+                let tag = match &message.raw {
+                    tl::enums::Message::Message(raw) => raw.from_rank.clone(),
+                    _ => None,
+                };
                 Fetched {
                     id: message.id(),
                     author_id,
                     name,
                     user,
+                    tag,
                     text: message.text().to_owned(),
                 }
             })

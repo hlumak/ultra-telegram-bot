@@ -30,6 +30,7 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 - **Quote stickers**: answer a message with `/q` and the bot draws it as a sticker,
   with the author's photo and name
   - `/q 3` takes the two messages after it as well, `/q -3` the two before it
+  - The name is followed by the author's emoji status and by their tag in the group
   - `/qs` saves a sticker to the group's own sticker pack, `/qd` removes it
 - **Games of chance**, typed as ordinary messages (Russian spellings work too)
   - `!інфа завтра буде сніг`: how likely it is, in percent

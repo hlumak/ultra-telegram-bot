@@ -1,5 +1,7 @@
 //! Draws messages as a quote sticker: for each author a round photo, and
-//! next to it a bubble with the name and what was said.
+//! next to it a bubble with the name and what was said. The name is followed
+//! by what Telegram shows after it: the emoji status of the author and the
+//! tag they carry in the group.
 //!
 //! Everything is laid out in units of its own, as if the sticker were about
 //! 400 wide, and then drawn at the scale that makes its longer side 512
@@ -13,8 +15,8 @@ use cosmic_text::{
     fontdb,
 };
 use tiny_skia::{
-    FillRule, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap,
-    PremultipliedColorU8, SpreadMode, Transform,
+    ColorU8, FillRule, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap,
+    PremultipliedColorU8, Rect, SpreadMode, Transform,
 };
 use unicode_script::Script;
 use zune_jpeg::JpegDecoder;
@@ -50,9 +52,26 @@ const LINE_WIDTH: f32 = 340.0;
 const NAME_SIZE: (f32, f32) = (14.5, 19.0);
 const TEXT_SIZE: (f32, f32) = (16.0, 21.0);
 const INITIAL_SIZE: (f32, f32) = (16.0, 21.0);
+const TAG_SIZE: (f32, f32) = (11.0, 14.0);
+/// The side of the emoji status: as tall as the letters of the name.
+const STATUS: f32 = 16.0;
+/// Between the name and the emoji status, and between those and the tag.
+const STATUS_GAP: f32 = 4.0;
+const TAG_GAP: f32 = 6.0;
+/// The tag stands on a pill of this height, this far from its ends.
+const TAG_HEIGHT: f32 = 16.0;
+const TAG_PAD_X: f32 = 6.0;
+/// How much of the author's color the pill under a tag takes, out of 255.
+const TAG_BACKING: u8 = 0x38;
+/// However long the row gets, the name keeps this share of a line.
+const NAME_SHARE: f32 = 0.4;
 /// Longer texts are cut: shrunk to fit a sticker, nobody could read them.
 const LONGEST_TEXT: usize = 900;
 const LONGEST_NAME: usize = 32;
+/// Telegram's own limit on a tag.
+const LONGEST_TAG: usize = 16;
+/// An emoji is a hundred pixels across; a picture far larger is not one.
+const LARGEST_STATUS: u32 = 1024;
 
 const BUBBLE: Color = Color::rgb(0x24, 0x2B, 0x3A);
 const WHITE: Color = Color::rgb(0xFF, 0xFF, 0xFF);
@@ -76,6 +95,21 @@ pub struct Author {
     /// The profile photo, as the JPEG Telegram keeps. Without one, or with one
     /// that cannot be read, the circle holds the first letter of the name.
     pub photo: Option<Arc<[u8]>>,
+    /// The tag of the author in the group, or their title as an admin.
+    pub tag: Option<String>,
+    /// The emoji the author set as their status.
+    pub status: Option<Status>,
+}
+
+/// An emoji status, as the picture Telegram keeps for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// A WebP, or the JPEG preview of an animated emoji. One that cannot be
+    /// read is left out.
+    pub image: Arc<[u8]>,
+    /// Whether the emoji is a silhouette that takes the color of the text
+    /// around it, here the color of the name.
+    pub tinted: bool,
 }
 
 impl Author {
@@ -104,12 +138,16 @@ pub struct Sticker {
 pub fn render(quotes: &[Quote]) -> Result<Sticker> {
     ensure!(!quotes.is_empty(), "there is nothing to quote");
     let mut pen = Pen::new();
+    let statuses: Vec<Option<Pixmap>> = quotes
+        .iter()
+        .map(|quote| decode_status(&quote.author))
+        .collect();
 
     // Laid out twice: once to learn how large the quote is, and once more at
     // the scale that brings it to the size of a sticker.
-    let natural = Layout::new(&mut pen, quotes, 1.0);
+    let natural = Layout::new(&mut pen, quotes, &statuses, 1.0);
     let scale = SIDE / natural.width.max(MIN_WIDTH).max(natural.height);
-    let mut layout = Layout::new(&mut pen, quotes, scale);
+    let mut layout = Layout::new(&mut pen, quotes, &statuses, scale);
 
     let (width, height) = if natural.width.max(MIN_WIDTH) >= natural.height {
         (SIDE, layout.height.min(SIDE))
@@ -232,6 +270,9 @@ struct Bubble<'a> {
     /// The first of the author's messages in a row: it shows the photo and the name.
     leads: bool,
     name: Option<Block>,
+    /// The emoji status and the tag, which follow the name on its first line.
+    status: Option<&'a Pixmap>,
+    tag: Option<Block>,
     text: Block,
     top: f32,
     width: f32,
@@ -247,20 +288,33 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn new(pen: &mut Pen, quotes: &'a [Quote], scale: f32) -> Self {
+    fn new(pen: &mut Pen, quotes: &'a [Quote], statuses: &'a [Option<Pixmap>], scale: f32) -> Self {
         let scaled = |(size, line_height): (f32, f32)| (size * scale, line_height * scale);
         let line_width = LINE_WIDTH * scale;
         let mut bubbles: Vec<Bubble> = Vec::with_capacity(quotes.len());
         let mut top = 0.0;
 
-        for quote in quotes {
+        for (quote, status) in quotes.iter().zip(statuses) {
             let author = &quote.author;
             let leads = bubbles
                 .last()
                 .is_none_or(|previous| previous.author != author);
             let name = shortened(&author.name, LONGEST_NAME);
-            let name = (leads && !name.is_empty())
-                .then(|| pen.block(&name, scaled(NAME_SIZE), Weight::SEMIBOLD, line_width));
+            let named = leads && !name.is_empty();
+
+            // What follows the name is measured first: the name gets the rest of the line.
+            let status = status.as_ref().filter(|_| named);
+            let tag = author.tag.as_deref().map(|tag| shortened(tag, LONGEST_TAG));
+            let tag = tag
+                .filter(|tag| named && !tag.is_empty())
+                .map(|tag| pen.block(&tag, scaled(TAG_SIZE), Weight::SEMIBOLD, line_width));
+            let after_name = status.map_or(0.0, |_| (STATUS_GAP + STATUS) * scale)
+                + tag
+                    .as_ref()
+                    .map_or(0.0, |tag| tag.width + (TAG_GAP + 2.0 * TAG_PAD_X) * scale);
+            let name_width = (line_width - after_name).max(line_width * NAME_SHARE);
+            let name =
+                named.then(|| pen.block(&name, scaled(NAME_SIZE), Weight::SEMIBOLD, name_width));
             let text = pen.block(
                 &shortened(&quote.text, LONGEST_TEXT),
                 scaled(TEXT_SIZE),
@@ -271,13 +325,15 @@ impl<'a> Layout<'a> {
             let (name_width, name_height) = name
                 .as_ref()
                 .map_or((0.0, 0.0), |name| (name.width, name.height));
-            let width = name_width.max(text.width) + 2.0 * PAD_X * scale;
+            let width = (name_width + after_name).max(text.width) + 2.0 * PAD_X * scale;
             // Never lower than the photo beside it.
             let height = (name_height + text.height + 2.0 * PAD_Y * scale).max(PHOTO * scale);
             bubbles.push(Bubble {
                 author,
                 leads,
                 name,
+                status,
+                tag,
                 text,
                 top,
                 width,
@@ -312,13 +368,35 @@ impl<'a> Layout<'a> {
 
             let mut top = bubble.top + PAD_Y * scale;
             if let Some(name) = &mut bubble.name {
-                pen.write(
-                    canvas,
-                    name,
-                    left + PAD_X * scale,
-                    top,
-                    bubble.author.color(),
-                );
+                let color = bubble.author.color();
+                pen.write(canvas, name, left + PAD_X * scale, top, color);
+
+                // The status and the tag stand in the middle of the name's first line.
+                let line = NAME_SIZE.1 * scale;
+                let mut after = left + PAD_X * scale + name.width;
+                if let Some(status) = bubble.status {
+                    after += STATUS_GAP * scale;
+                    let side = STATUS * scale;
+                    draw_status(canvas, status, after, top + (line - side) / 2.0, side);
+                    after += side;
+                }
+                if let Some(tag) = &mut bubble.tag {
+                    after += TAG_GAP * scale;
+                    let (width, height) = (tag.width + 2.0 * TAG_PAD_X * scale, TAG_HEIGHT * scale);
+                    let pill_top = top + (line - height) / 2.0;
+                    if let Some(pill) = rounded(after, pill_top, width, height, scale) {
+                        let backing = Color::rgba(color.r(), color.g(), color.b(), TAG_BACKING);
+                        fill(canvas, &pill, &plain(backing));
+                    }
+                    let above = (height - tag.height) / 2.0;
+                    pen.write(
+                        canvas,
+                        tag,
+                        after + TAG_PAD_X * scale,
+                        pill_top + above,
+                        color,
+                    );
+                }
                 top += name.height;
             }
             pen.write(canvas, &mut bubble.text, left + PAD_X * scale, top, WHITE);
@@ -379,6 +457,80 @@ fn decode_photo(jpeg: &[u8]) -> Option<(Pixmap, u16, u16)> {
     let size = IntSize::from_wh(u32::from(info.width), u32::from(info.height))?;
     // A JPEG has no transparency, so its colors are already what a pixmap holds.
     Some((Pixmap::from_vec(colors, size)?, info.width, info.height))
+}
+
+/// The emoji status of the author as a picture ready to draw; one that is
+/// only a silhouette comes in the color of the name. `None` without a status
+/// or when its picture cannot be read.
+fn decode_status(author: &Author) -> Option<Pixmap> {
+    let status = author.status.as_ref()?;
+    let Some((colors, width, height)) = decode_webp(&status.image) else {
+        // An opaque preview has no silhouette to color.
+        return decode_photo(&status.image).map(|(picture, _, _)| picture);
+    };
+
+    let tint = author.color();
+    let mut picture = Pixmap::new(width, height)?;
+    for (pixel, color) in picture
+        .pixels_mut()
+        .iter_mut()
+        .zip(colors.as_chunks::<4>().0)
+    {
+        let [red, green, blue, alpha] = *color;
+        let color = if status.tinted {
+            ColorU8::from_rgba(tint.r(), tint.g(), tint.b(), alpha)
+        } else {
+            ColorU8::from_rgba(red, green, blue, alpha)
+        };
+        *pixel = color.premultiply();
+    }
+    Some(picture)
+}
+
+/// The pixels of a WebP as red, green, blue and opacity, with its width and
+/// height. `None` if it is not one, or is far too large for an emoji.
+fn decode_webp(webp: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > LARGEST_STATUS || height > LARGEST_STATUS {
+        return None;
+    }
+    let mut colors = vec![0; decoder.output_buffer_size()?];
+    decoder.read_image(&mut colors).ok()?;
+    if !decoder.has_alpha() {
+        colors = colors
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[red, green, blue]| [red, green, blue, u8::MAX])
+            .collect();
+    }
+    Some((colors, width, height))
+}
+
+/// Draws `status` in the square of `side` whose top left corner is at `(left, top)`.
+fn draw_status(canvas: &mut Pixmap, status: &Pixmap, left: f32, top: f32, side: f32) {
+    let Some(square) = Rect::from_xywh(left, top, side, side) else {
+        return;
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "an emoji is at most a thousand pixels across"
+    )]
+    let (width, height) = (status.width() as f32, status.height() as f32);
+    let transform = Transform::from_scale(side / width, side / height).post_translate(left, top);
+    let paint = Paint {
+        shader: Pattern::new(
+            status.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bilinear,
+            1.0,
+            transform,
+        ),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    canvas.fill_rect(square, &paint, Transform::identity(), None);
 }
 
 /// A rectangle with round corners.
@@ -501,7 +653,7 @@ fn nearest(coordinate: f32) -> i32 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Author, Quote, Sticker, render};
+    use super::{Author, Quote, Status, Sticker, render};
 
     const RED_PHOTO: &[u8] = include_bytes!("fixtures/red.jpg");
     /// The color of the bubble, and the name colors of the authors 0, 2 and 5.
@@ -510,6 +662,7 @@ mod tests {
     const VIOLET: [u8; 4] = [0xD6, 0x69, 0xED, 0xFF];
     const BLUE: [u8; 4] = [0x2A, 0x9E, 0xF1, 0xFF];
     const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+    const GREEN: [u8; 4] = [0x00, 0xC8, 0x00, 0xFF];
 
     fn quote(id: i64, name: &str, text: &str) -> Quote {
         Quote {
@@ -517,6 +670,8 @@ mod tests {
                 id,
                 name: name.to_owned(),
                 photo: None,
+                tag: None,
+                status: None,
             },
             text: text.to_owned(),
         }
@@ -525,6 +680,35 @@ mod tests {
     fn with_photo(mut quote: Quote, photo: &[u8]) -> Quote {
         quote.author.photo = Some(Arc::from(photo));
         quote
+    }
+
+    fn with_tag(mut quote: Quote, tag: &str) -> Quote {
+        quote.author.tag = Some(tag.to_owned());
+        quote
+    }
+
+    fn with_status(mut quote: Quote, image: &[u8], tinted: bool) -> Quote {
+        quote.author.status = Some(Status {
+            image: Arc::from(image),
+            tinted,
+        });
+        quote
+    }
+
+    /// An emoji of one `color` all over, as Telegram keeps it.
+    fn emoji(color: [u8; 4]) -> Vec<u8> {
+        let colors = color.repeat(100 * 100);
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&colors, 100, 100, image_webp::ColorType::Rgba8)
+            .unwrap();
+        webp
+    }
+
+    /// How many pixels of the sticker have exactly this `color`.
+    fn count(sticker: &Sticker, color: [u8; 4]) -> usize {
+        let pixels = pixels(sticker);
+        pixels.iter().filter(|pixel| **pixel == color).count()
     }
 
     /// The pixels of a sticker, each as red, green, blue and opacity.
@@ -669,6 +853,99 @@ mod tests {
         let endless = render(&[quote(2, "Hlumak", &"слово ".repeat(5000))]).unwrap();
         assert_eq!(endless.height, 512);
         assert!(endless.width > 300, "{}", endless.width);
+    }
+
+    #[test]
+    fn the_emoji_status_follows_the_name() {
+        let plain = render(&[quote(0, "Ann", "Hello there, everyone")]).unwrap();
+        let quote = with_status(
+            quote(0, "Ann", "Hello there, everyone"),
+            &emoji(GREEN),
+            false,
+        );
+        let sticker = render(&[quote]).unwrap();
+
+        assert_eq!(count(&plain, GREEN), 0);
+        // Sixteen units a side, at the scale of a short quote: about 37 pixels.
+        let drawn = count(&sticker, GREEN);
+        assert!((1000..1500).contains(&drawn), "{drawn}");
+        // On the name's line, right after the name.
+        assert_eq!(pixel_at(&sticker, 44.0 + 12.0 + 40.0, 8.0 + 9.5), GREEN);
+        assert_eq!(pixel_at(&sticker, 44.0 + 12.0 + 40.0, 8.0 + 30.0), BUBBLE);
+    }
+
+    #[test]
+    fn a_silhouette_status_takes_the_color_of_the_name() {
+        let black = emoji([0, 0, 0, 0xFF]);
+        let own = render(&[with_status(quote(0, "Ann", "Hello there"), &black, false)]).unwrap();
+        let tinted = render(&[with_status(quote(0, "Ann", "Hello there"), &black, true)]).unwrap();
+        let plain = render(&[quote(0, "Ann", "Hello there")]).unwrap();
+
+        assert!(count(&own, [0, 0, 0, 0xFF]) > 1000);
+        assert_eq!(count(&tinted, [0, 0, 0, 0xFF]), 0);
+        assert!(count(&tinted, RED) > count(&plain, RED) + 1000);
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_read_is_left_out() {
+        let plain = render(&[quote(0, "Ann", "Hello there")]).unwrap();
+        let broken = with_status(quote(0, "Ann", "Hello there"), b"not a picture", false);
+
+        assert_eq!(render(&[broken]).unwrap(), plain);
+    }
+
+    #[test]
+    fn the_tag_follows_the_name_on_a_pill_in_the_color_of_the_author() {
+        let plain = render(&[quote(0, "Ann", "Hello there, everyone")]).unwrap();
+        let tagged = with_tag(quote(0, "Ann", "Hello there, everyone"), "boss");
+        let sticker = render(&[tagged]).unwrap();
+
+        // The letters of the tag are in the color of the name, further right.
+        assert!(count(&sticker, RED) > count(&plain, RED));
+        // The pill is the bubble with some of that color over it.
+        let pill = pixel_at(&sticker, 93.5, 17.5);
+        assert_ne!(pill, BUBBLE);
+        assert_ne!(pill, RED);
+        assert!(pill[0] > BUBBLE[0] && pill[0] < RED[0], "{pill:?}");
+        assert_eq!(pixel_at(&plain, 93.5, 17.5), BUBBLE);
+    }
+
+    #[test]
+    fn a_long_name_with_a_status_and_a_tag_still_fits_the_sticker() {
+        let name = "Надзвичайно Довге Імʼя Людини";
+        let text = "ліміт на ці кілька годин вичерпано";
+        let full = with_status(
+            with_tag(quote(2, name, text), "найдовший тег у"),
+            &emoji(GREEN),
+            false,
+        );
+        let sticker = render(&[full]).unwrap();
+
+        assert_eq!(sticker.width, 512);
+        assert!(count(&sticker, GREEN) > 0);
+        // Nothing is cut off at the right edge: no letter reaches the last column.
+        let pixels = pixels(&sticker);
+        let last_column = pixels.iter().skip(511).step_by(512);
+        assert!(
+            last_column
+                .clone()
+                .all(|pixel| pixel[3] < 0xFF || *pixel == BUBBLE)
+        );
+    }
+
+    #[test]
+    fn an_empty_tag_and_extras_without_a_name_are_not_drawn() {
+        let plain = render(&[quote(0, "Ann", "Hello there")]).unwrap();
+        let blank = with_tag(quote(0, "Ann", "Hello there"), "  ");
+        assert_eq!(render(&[blank]).unwrap(), plain);
+
+        let nameless = render(&[quote(0, "", "Hello there")]).unwrap();
+        let extras = with_status(
+            with_tag(quote(0, "", "Hello there"), "boss"),
+            &emoji(GREEN),
+            false,
+        );
+        assert_eq!(render(&[extras]).unwrap(), nameless);
     }
 
     #[test]

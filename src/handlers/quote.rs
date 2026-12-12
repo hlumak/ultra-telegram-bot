@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use frankenstein::AsyncTelegramApi;
 use frankenstein::input_file::FileUpload;
 use frankenstein::methods::{
-    AddStickerToSetParams, CreateNewStickerSetParams, DeleteStickerFromSetParams, GetFileParams,
-    GetUserProfilePhotosParams, SendStickerParams,
+    AddStickerToSetParams, CreateNewStickerSetParams, DeleteStickerFromSetParams, GetChatParams,
+    GetCustomEmojiStickersParams, GetFileParams, GetUserProfilePhotosParams, SendStickerParams,
 };
 use frankenstein::stickers::{InputSticker, Sticker, StickerFormat};
 use frankenstein::types::{Chat, ChatType, Message, MessageOrigin, User};
@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::app::App;
 use crate::handlers::download::text_of;
-use crate::quote::{self, Author, Quote};
+use crate::quote::{self, Author, Quote, Status};
 use crate::store::Pack;
 use crate::telegram::{Target, is_group, reply_html, reply_text, reply_to};
 use crate::texts;
@@ -38,8 +38,11 @@ struct Said {
     /// Tells authors apart and colors the name; made up for those without an account.
     author_id: i64,
     name: String,
-    /// The account to ask for a profile photo, if the author is a person.
+    /// The account to ask for a profile photo and an emoji status, if the
+    /// author is a person.
     user: Option<u64>,
+    /// The tag the author carries in this group, or their title as an admin.
+    tag: Option<String>,
     text: String,
 }
 
@@ -186,6 +189,7 @@ async fn neighbors(app: &App, message: &Message, replied: i32, span: i32) -> Vec
                     author_id: found.author_id,
                     name: found.name,
                     user: found.user,
+                    tag: found.tag,
                     text,
                 };
                 (found.id, said)
@@ -201,31 +205,73 @@ async fn neighbors(app: &App, message: &Message, replied: i32, span: i32) -> Vec
     }
 }
 
-/// Turns what was said into quotes, each with the photo of its author.
+/// Turns what was said into quotes, each with the photo and the emoji status
+/// of its author.
 async fn with_photos(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
-    let mut photos: HashMap<u64, Option<Arc<[u8]>>> = HashMap::new();
+    type Looks = (Option<Arc<[u8]>>, Option<Status>);
+    let mut known: HashMap<u64, Looks> = HashMap::new();
     let mut quotes = Vec::with_capacity(messages.len());
 
     for (_, said) in messages {
-        let photo = match said.user {
-            Some(user) if photos.contains_key(&user) => photos[&user].clone(),
+        let (photo, status) = match said.user {
+            Some(user) if known.contains_key(&user) => known[&user].clone(),
             Some(user) => {
-                let fetched = photo(app, user).await;
-                photos.insert(user, fetched.clone());
-                fetched
+                let looks = (photo(app, user).await, status(app, user).await);
+                known.insert(user, looks.clone());
+                looks
             }
-            None => None,
+            None => (None, None),
         };
         quotes.push(Quote {
             author: Author {
                 id: said.author_id,
                 name: said.name,
                 photo,
+                tag: said.tag,
+                status,
             },
             text: said.text,
         });
     }
     quotes
+}
+
+/// The emoji the user set as their status, as a picture. `None` if they set
+/// none or it cannot be had.
+async fn status(app: &App, user: u64) -> Option<Status> {
+    let params = GetChatParams::builder()
+        .chat_id(i64::try_from(user).ok()?)
+        .build();
+    let profile = match app.bot.get_chat(&params).await {
+        Ok(response) => response.result,
+        Err(error) => {
+            debug!(user, "no profile: {error}");
+            return None;
+        }
+    };
+    let emoji = profile.emoji_status_custom_emoji_id?;
+
+    let params = GetCustomEmojiStickersParams::builder()
+        .custom_emoji_ids(vec![emoji])
+        .build();
+    let found = match app.bot.get_custom_emoji_stickers(&params).await {
+        Ok(response) => response.result,
+        Err(error) => {
+            debug!(user, "no emoji status: {error}");
+            return None;
+        }
+    };
+    let emoji = found.into_iter().next()?;
+    // An emoji that moves is a film or a drawing program; its preview is a picture.
+    let picture = if emoji.is_animated || emoji.is_video {
+        emoji.thumbnail?.file_id
+    } else {
+        emoji.file_id
+    };
+    Some(Status {
+        image: file(app, &picture).await?,
+        tinted: emoji.needs_repainting == Some(true),
+    })
 }
 
 /// The profile photo of the user in its smallest size, which is plenty for
@@ -244,8 +290,12 @@ async fn photo(app: &App, user: u64) -> Option<Arc<[u8]>> {
     };
     // The sizes of a photo come smallest first.
     let smallest = photos.first()?.first()?;
+    file(app, &smallest.file_id).await
+}
 
-    let params = GetFileParams::builder().file_id(&smallest.file_id).build();
+/// What Telegram keeps under `file_id`. `None` if it cannot be had in time.
+async fn file(app: &App, file_id: &str) -> Option<Arc<[u8]>> {
+    let params = GetFileParams::builder().file_id(file_id).build();
     let path = app.bot.get_file(&params).await.ok()?.result.file_path?;
     let fetched = async {
         let response = app
@@ -261,7 +311,7 @@ async fn photo(app: &App, user: u64) -> Option<Arc<[u8]>> {
     match fetched.await {
         Ok(bytes) => Some(Arc::from(&bytes[..])),
         Err(error) => {
-            debug!(user, "profile photo not fetched: {error}");
+            debug!(file_id, "file not fetched: {error}");
             None
         }
     }
@@ -339,10 +389,16 @@ fn said(message: &Message) -> Said {
             (None, None) => (0, String::new(), None),
         },
     };
+    // The tag belongs to whoever sent the message here, not to whom it is forwarded from.
+    let tag = match message.forward_origin {
+        Some(_) => None,
+        None => message.sender_tag.clone(),
+    };
     Said {
         author_id,
         name,
         user,
+        tag,
         text: content(message),
     }
 }
@@ -458,6 +514,21 @@ mod tests {
         400,
         r#"{"ok":false,"error_code":400,"description":"Bad Request: PEER_ID_INVALID"}"#,
     );
+    /// The profile of a user who set no emoji status.
+    const NO_STATUS: (u16, &str) = (
+        200,
+        r#"{"ok":true,"result":{"id":6,"type":"private","first_name":"Bob",
+        "accepted_gift_types":{"unlimited_gifts":true,"limited_gifts":true,
+        "unique_gifts":true,"premium_subscription":true,"gifts_from_channels":true}}}"#,
+    );
+    /// The profile of a user whose status is the custom emoji 77.
+    const WITH_STATUS: (u16, &str) = (
+        200,
+        r#"{"ok":true,"result":{"id":6,"type":"private","first_name":"Bob",
+        "emoji_status_custom_emoji_id":"77",
+        "accepted_gift_types":{"unlimited_gifts":true,"limited_gifts":true,
+        "unique_gifts":true,"premium_subscription":true,"gifts_from_channels":true}}}"#,
+    );
 
     /// A message in the group, with `rest` as its other fields.
     fn in_group(rest: &str) -> String {
@@ -518,9 +589,26 @@ mod tests {
                 author_id: 6,
                 name: "Bob Stone".to_owned(),
                 user: Some(6),
+                tag: None,
                 text: "привіт".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn the_tag_of_the_sender_is_quoted_but_not_under_a_forwarded_message() {
+        let tagged = parsed(
+            r#""from":{"id":6,"is_bot":false,"first_name":"Bob"},"sender_tag":"бос",
+            "text":"привіт""#,
+        );
+        assert_eq!(said(&tagged).tag.as_deref(), Some("бос"));
+
+        let forwarded = parsed(
+            r#""from":{"id":6,"is_bot":false,"first_name":"Bob"},"sender_tag":"бос",
+            "text":"мудра думка","forward_origin":{"type":"user","date":1700000000,
+            "sender_user":{"id":8,"is_bot":false,"first_name":"Cat"}}"#,
+        );
+        assert_eq!(said(&forwarded).tag, None);
     }
 
     #[test]
@@ -624,16 +712,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_with_q_is_answered_with_a_sticker() {
-        let telegram = serve(vec![NO_PHOTOS, SENT]).await;
+        let telegram = serve(vec![NO_PHOTOS, NO_STATUS, SENT]).await;
         let rates = serve(vec![]).await;
         let (app, _dir) = app(&telegram, &rates).await;
 
         app.handle(group_reply("/q", &from_bob("привіт"))).await;
 
         let requests = telegram.requests();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert_eq!(method(&requests[0]), "getUserProfilePhotos");
         assert_eq!(body(&requests[0])["user_id"], 6);
+        assert_eq!(method(&requests[1]), "getChat");
+        assert_eq!(body(&requests[1])["chat_id"], 6);
+        let requests = &requests[1..];
         assert_eq!(method(&requests[1]), "sendSticker");
         for part in [
             "name=\"chat_id\"\r\n\r\n-100\r\n",
@@ -659,21 +750,76 @@ mod tests {
         );
         // Not a picture: the sticker is made all the same, with a letter in the circle.
         const PICTURE: (u16, &str) = (200, "not a picture");
-        let telegram = serve(vec![PHOTOS, FILE, PICTURE, SENT]).await;
+        let telegram = serve(vec![PHOTOS, FILE, PICTURE, NO_STATUS, SENT]).await;
         let rates = serve(vec![]).await;
         let (app, _dir) = app(&telegram, &rates).await;
 
         app.handle(group_reply("/q", &from_bob("привіт"))).await;
 
         let requests = telegram.requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         assert_eq!(body(&requests[1])["file_id"], "small");
         assert!(
             requests[2].starts_with("GET /file/bot1:test/photos/file_1.jpg HTTP/1.1\r\n"),
             "{}",
             requests[2]
         );
-        assert_eq!(method(&requests[3]), "sendSticker");
+        assert_eq!(method(&requests[4]), "sendSticker");
+    }
+
+    #[tokio::test]
+    async fn the_emoji_status_of_the_author_is_fetched_for_the_sticker() {
+        const EMOJI: (u16, &str) = (
+            200,
+            r#"{"ok":true,"result":[{"file_id":"emoji","file_unique_id":"e",
+            "type":"custom_emoji","width":100,"height":100,"is_animated":false,
+            "is_video":false,"custom_emoji_id":"77","needs_repainting":true}]}"#,
+        );
+        const FILE: (u16, &str) = (
+            200,
+            r#"{"ok":true,"result":{"file_id":"emoji","file_unique_id":"e","file_path":"stickers/file_2.webp"}}"#,
+        );
+        // Not a picture: the sticker is made all the same, without the status.
+        const PICTURE: (u16, &str) = (200, "not a picture");
+        let telegram = serve(vec![NO_PHOTOS, WITH_STATUS, EMOJI, FILE, PICTURE, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q", &from_bob("привіт"))).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(method(&requests[2]), "getCustomEmojiStickers");
+        assert_eq!(body(&requests[2])["custom_emoji_ids"][0], "77");
+        assert_eq!(body(&requests[3])["file_id"], "emoji");
+        assert!(
+            requests[4].starts_with("GET /file/bot1:test/stickers/file_2.webp HTTP/1.1\r\n"),
+            "{}",
+            requests[4]
+        );
+        assert_eq!(method(&requests[5]), "sendSticker");
+    }
+
+    #[tokio::test]
+    async fn an_emoji_status_that_moves_is_drawn_from_its_preview() {
+        const EMOJI: (u16, &str) = (
+            200,
+            r#"{"ok":true,"result":[{"file_id":"film","file_unique_id":"e",
+            "type":"custom_emoji","width":100,"height":100,"is_animated":false,
+            "is_video":true,"custom_emoji_id":"77","thumbnail":{"file_id":"preview",
+            "file_unique_id":"p","width":100,"height":100}}]}"#,
+        );
+        let telegram = serve(vec![NO_PHOTOS, WITH_STATUS, EMOJI, REFUSED, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q", &from_bob("привіт"))).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(method(&requests[3]), "getFile");
+        assert_eq!(body(&requests[3])["file_id"], "preview");
+        assert_eq!(method(&requests[4]), "sendSticker");
     }
 
     #[tokio::test]
@@ -691,15 +837,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_sticker_telegram_refuses_is_apologized_for() {
-        let telegram = serve(vec![NO_PHOTOS, REFUSED, SENT]).await;
+        let telegram = serve(vec![NO_PHOTOS, NO_STATUS, REFUSED, SENT]).await;
         let rates = serve(vec![]).await;
         let (app, _dir) = app(&telegram, &rates).await;
 
         app.handle(group_reply("/q", &from_bob("привіт"))).await;
 
         let requests = telegram.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(body(&requests[2])["text"], texts::QUOTE_FAILED);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(body(&requests[3])["text"], texts::QUOTE_FAILED);
     }
 
     #[tokio::test]
