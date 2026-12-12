@@ -2,15 +2,21 @@
 //! and every tap redraws the same message.
 
 use anyhow::Result;
-use frankenstein::methods::{EditMessageTextParams, SendMessageParams};
-use frankenstein::types::{CallbackQuery, Message, ReplyMarkup};
+use frankenstein::methods::{EditMessageTextParams, SendMessageParams, SetMyCommandsParams};
+use frankenstein::types::{
+    BotCommandScope, BotCommandScopeChat, CallbackQuery, Message, ReplyMarkup,
+};
 use frankenstein::{AsyncTelegramApi, ParseMode};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::app::App;
+use crate::command::Command;
 use crate::handlers::access::{self, Action};
-use crate::handlers::admin_screens::{self as screens, Holdings, Origin, Screen, Section, Tap};
+use crate::handlers::admin_screens::{
+    self as screens, Health, Holdings, Origin, Screen, Section, Tap,
+};
 use crate::store::{Access, Status};
+use crate::telegram::Bot;
 use crate::texts;
 
 /// `/admin`: sends the menu. The caller has checked that it is the owner
@@ -25,6 +31,23 @@ pub async fn open(app: &App, message: &Message) -> Result<()> {
         .build();
     app.bot.send_message(&params).await?;
     Ok(())
+}
+
+/// Puts `/admin` into the `/` menu of the owner's private chat with the
+/// bot, and of that chat only. It cannot be done for an owner who never
+/// started the bot, which is no reason not to run.
+pub async fn list_command(bot: &Bot, admin_id: u64) {
+    let Ok(chat_id) = i64::try_from(admin_id) else {
+        return;
+    };
+    let scope = BotCommandScopeChat::builder().chat_id(chat_id).build();
+    let params = SetMyCommandsParams::builder()
+        .commands(Command::owner_menu())
+        .scope(BotCommandScope::Chat(scope))
+        .build();
+    if let Err(error) = bot.set_my_commands(&params).await {
+        warn!("could not put /admin into the owner's command menu: {error}");
+    }
 }
 
 /// A tap on a button of the menu: shows the screen it leads to, in place
@@ -56,7 +79,16 @@ pub async fn tap(app: &App, query: &CallbackQuery, tap: Tap) -> Result<()> {
             }
         }
         Tap::Sure { chat_id, origin } => act(app, query, Action::Remove, chat_id, origin).await?,
-        Tap::Status | Tap::Noop => return access::acknowledge(app, query, None).await,
+        Tap::Status => {
+            let health = Health {
+                version: env!("CARGO_PKG_VERSION"),
+                downloads: app.downloader.is_some(),
+                members: app.members.is_some(),
+            };
+            let list = app.store.access_list().await?;
+            (screens::status(&health, &list), None)
+        }
+        Tap::Noop => return access::acknowledge(app, query, None).await,
     };
     show(app, query, screen).await;
     access::acknowledge(app, query, said).await
@@ -581,5 +613,62 @@ mod tests {
             let access = app.store.access(-100).await.unwrap();
             assert_eq!(standing(access), Some(Status::Allowed), "{data}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tap_on_the_status_shows_it() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:status")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        let text = body(&requests[0])["text"].as_str().unwrap().to_owned();
+        let version = format!("Версія: {}\n", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&version), "{text}");
+        assert!(
+            text.contains(texts::DOWNLOADS_OFF),
+            "the test bot has none: {text}"
+        );
+        assert!(text.contains(texts::MEMBERS_OFF), "{text}");
+        assert!(text.contains("👥 Групи: 1"), "{text}");
+        assert_eq!(method(&requests[1]), "answerCallbackQuery");
+    }
+
+    #[tokio::test]
+    async fn the_owner_gets_the_panel_in_their_own_command_menu() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+
+        super::list_command(&app.bot, ADMIN).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "setMyCommands");
+        let sent = body(&requests[0]);
+        assert_eq!(sent["scope"]["type"], "chat");
+        assert_eq!(sent["scope"]["chat_id"], ADMIN);
+        assert_eq!(sent["commands"][0]["command"], "admin");
+        assert_eq!(sent["commands"][1]["command"], "tag_all");
+    }
+
+    #[tokio::test]
+    async fn an_owner_who_never_started_the_bot_does_not_stop_it_from_starting() {
+        const NO_CHAT: (u16, &str) = (
+            400,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+        );
+        let telegram = serve(vec![NO_CHAT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+
+        super::list_command(&app.bot, ADMIN).await;
+
+        assert_eq!(telegram.requests().len(), 1);
     }
 }

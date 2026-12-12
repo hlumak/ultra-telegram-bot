@@ -2,6 +2,8 @@
 //! the access list alone. Every button says in its data where it leads, so
 //! nothing has to be remembered between taps.
 
+use std::fmt::Write;
+
 use frankenstein::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::handlers::access::{self, Action};
@@ -316,6 +318,40 @@ pub fn confirm(access: &Access, origin: Origin) -> Screen {
     Screen::new(text, vec![answers])
 }
 
+/// What of the bot works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Health {
+    pub version: &'static str,
+    /// Whether the download tools are installed.
+    pub downloads: bool,
+    /// Whether the bot can list the members of a group, for tagging and the games.
+    pub members: bool,
+}
+
+/// How the bot is doing, and how many chats each section holds.
+pub fn status(health: &Health, list: &[Access]) -> Screen {
+    let downloads = if health.downloads {
+        texts::DOWNLOADS_ON
+    } else {
+        texts::DOWNLOADS_OFF
+    };
+    let members = if health.members {
+        texts::MEMBERS_ON
+    } else {
+        texts::MEMBERS_OFF
+    };
+    let mut text = format!(
+        "{}\n\n{}\n{downloads}\n{members}\n",
+        texts::STATUS_TITLE,
+        texts::STATUS_VERSION.replace("{version}", health.version),
+    );
+    for section in Section::ALL {
+        // Writing into a `String` cannot fail.
+        let _ = write!(text, "\n{}: {}", section.title(), section.count(list));
+    }
+    Screen::new(text, vec![vec![button(texts::BACK_TO_MENU, Tap::Home)]])
+}
+
 /// The address of a sticker pack.
 fn pack_link(name: &str) -> String {
     format!("https://t.me/addstickers/{name}")
@@ -363,7 +399,9 @@ fn name_of(access: &Access) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Holdings, Origin, Screen, Section, Tap, chat, confirm, date, home, list};
+    use super::{
+        Health, Holdings, Origin, Screen, Section, Tap, chat, confirm, date, home, list, status,
+    };
     use crate::handlers::access::Action;
     use crate::store::{Access, Status};
     use crate::texts;
@@ -793,6 +831,53 @@ mod tests {
                 button("Так, прибрати", "adm:sure:-100:g:2"),
                 button("Скасувати", "adm:chat:-100:g:2")
             ]]
+        );
+    }
+
+    #[test]
+    fn the_status_tells_what_works_and_how_many_are_listed() {
+        let health = Health {
+            version: "1.2.3",
+            downloads: true,
+            members: false,
+        };
+        let chats = [
+            access(-1, "Waiting", Status::Pending),
+            access(-2, "Group", Status::Allowed),
+            access(-3, "Other", Status::Allowed),
+            access(6, "Bob", Status::Denied),
+        ];
+
+        let screen = status(&health, &chats);
+
+        assert_eq!(
+            screen.text,
+            "ℹ️ <b>Стан бота</b>\n\n\
+             Версія: 1.2.3\n\
+             Завантаження: працюють ✅\n\
+             Тегування й рандом: не налаштовані ❌\n\n\
+             ⏳ Запити: 1\n\
+             👥 Групи: 2\n\
+             👤 Люди: 0\n\
+             🚫 Відхилені: 1"
+        );
+        assert_eq!(rows(&screen), [vec![button("⬅ Меню", "adm:home")]]);
+    }
+
+    #[test]
+    fn the_status_tells_what_does_not_work() {
+        let health = Health {
+            version: "1.2.3",
+            downloads: false,
+            members: true,
+        };
+
+        let text = status(&health, &[]).text;
+
+        assert!(text.contains("\nЗавантаження: вимкнені ❌\n"), "{text}");
+        assert!(
+            text.contains("\nТегування й рандом: працюють ✅\n"),
+            "{text}"
         );
     }
 }

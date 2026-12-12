@@ -37,6 +37,7 @@ use crate::app::App;
 use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
+use crate::handlers::admin;
 use crate::members::Members;
 use crate::rates::Rates;
 use crate::store::Store;
@@ -139,7 +140,9 @@ async fn start(config: &Config) -> Result<App> {
 
     let rates = Rates::new(bot.http(), rates::COINBASE.to_owned());
 
-    if config.admin_id.is_none() {
+    if let Some(admin_id) = config.admin_id {
+        admin::list_command(&bot, admin_id).await;
+    } else {
         warn!("ADMIN_ID is not set: the bot is open to everyone");
     }
 

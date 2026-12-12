@@ -2,6 +2,8 @@
 
 use frankenstein::types::BotCommand;
 
+use crate::texts;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Start,
@@ -69,6 +71,16 @@ impl Command {
             "admin" => Some(Self::Admin),
             _ => None,
         }
+    }
+
+    /// The menu of the owner's private chat with the bot: the panel, then
+    /// what everyone has.
+    pub fn owner_menu() -> Vec<BotCommand> {
+        let admin = BotCommand::builder()
+            .command("admin")
+            .description(texts::ADMIN_COMMAND)
+            .build();
+        std::iter::once(admin).chain(Self::menu()).collect()
     }
 
     pub fn menu() -> Vec<BotCommand> {
@@ -168,6 +180,18 @@ mod tests {
                 .iter()
                 .all(|command| command.command != "admin")
         );
+    }
+
+    #[test]
+    fn the_owner_has_the_panel_in_their_menu() {
+        let owner_menu = Command::owner_menu();
+
+        assert_eq!(owner_menu[0].command, "admin");
+        assert_eq!(owner_menu[1..], Command::menu());
+        for entry in &owner_menu {
+            let command = format!("/{}", entry.command);
+            assert!(Command::parse(&command, BOT).is_some(), "{command}");
+        }
     }
 
     #[test]

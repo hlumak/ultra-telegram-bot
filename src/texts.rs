@@ -134,3 +134,14 @@ pub const BACK: &str = "⬅ Назад";
 pub const CONFIRM_REMOVAL: &str = "Прибрати групу «{title}»? Бот вийде з неї.";
 pub const CONFIRM_YES: &str = "Так, прибрати";
 pub const CONFIRM_NO: &str = "Скасувати";
+
+/// HTML.
+pub const STATUS_TITLE: &str = "ℹ️ <b>Стан бота</b>";
+/// `{version}` is the version of the bot.
+pub const STATUS_VERSION: &str = "Версія: {version}";
+pub const DOWNLOADS_ON: &str = "Завантаження: працюють ✅";
+pub const DOWNLOADS_OFF: &str = "Завантаження: вимкнені ❌";
+pub const MEMBERS_ON: &str = "Тегування й рандом: працюють ✅";
+pub const MEMBERS_OFF: &str = "Тегування й рандом: не налаштовані ❌";
+/// What the owner's own `/` menu says about `/admin`.
+pub const ADMIN_COMMAND: &str = "Адмін-панель";

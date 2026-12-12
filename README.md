@@ -108,9 +108,13 @@ press Start in the bot, and it becomes yours to hand out:
 - A group it is added to, or a person who writes to it, gets no answer until
   you allow them. The bot sends you a private message with two buttons, allow
   or deny; denying a group makes the bot leave it.
-- `/admin` in your private chat with the bot lists everyone on the list, the
-  requests still waiting included, with a button to take each one off. A group
-  taken off is left; a person taken off may ask again, a person denied may not.
+- `/admin` in your private chat with the bot opens a menu: the requests still
+  waiting, the allowed groups, the allowed people, the denied, and how the bot
+  itself is doing. Every chat has a page with what the bot keeps for it and
+  the buttons to allow it, deny it or take it off the list. A group taken off
+  is left, and the bot asks before doing that; a person taken off may ask
+  again, a person denied may not. `/admin` shows in the `/` menu of that chat
+  only.
 - In an allowed group every member can use the bot.
 - Groups the bot already served before `ADMIN_ID` was set stay allowed.
 
