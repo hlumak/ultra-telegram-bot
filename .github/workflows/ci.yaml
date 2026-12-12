@@ -1,0 +1,62 @@
+name: CI
+
+# Checks every push and pull request. On main it also builds the release
+# binary that the Deploy workflow puts on the server.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push replaces a run still going for the same branch
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks and release build
+    # The binary needs the glibc of the image it was built on, or newer, on the
+    # server: 2.39 for ubuntu-24.04. A server with an older one fails the
+    # deploy, which then rolls back.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Release build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: cargo build --release --locked
+
+      - name: Keep the binary for Deploy
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ultra-potuzhniy-bot-linux-x86_64
+          path: target/release/ultra-potuzhniy-bot
+          if-no-files-found: error
+          # Long enough to roll back by re-running an older Deploy
+          retention-days: 30

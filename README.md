@@ -112,6 +112,66 @@ To see what the bot costs on a given machine (Linux only, nothing touches Telegr
 python3 bench/bench.py target/release/ultra-potuzhniy-bot
 ```
 
+## Running on a server
+
+The bot runs as a systemd service under a user of its own, from
+`/opt/ultra-telegram-bot`. The unit, [`deploy/ultra-potuzhniy-bot.service`](deploy/ultra-potuzhniy-bot.service),
+gives it a low CPU and disk weight and caps its memory at 512 MB, so whatever
+else runs on the machine comes first, and lets it write only to `data/` and `libs/`.
+
+First install, as root on a Linux server with Python 3.10 or newer
+(on Debian and Ubuntu, `apt install python3-venv`):
+
+```sh
+useradd --system --home-dir /opt/ultra-telegram-bot/data --no-create-home --shell /usr/sbin/nologin tgbot
+install -d -m 755 /opt/ultra-telegram-bot
+install -d -o tgbot -g tgbot -m 700 /opt/ultra-telegram-bot/data /opt/ultra-telegram-bot/libs
+# .env: BOT_TOKEN, API_ID, API_HASH, and on a small server MAX_DOWNLOADS=1
+install -o root -g tgbot -m 640 .env /opt/ultra-telegram-bot/.env
+install -m 755 ultra-potuzhniy-bot /opt/ultra-telegram-bot/
+install -m 700 deploy/deploy.sh /opt/ultra-telegram-bot/deploy.sh
+cp deploy/ultra-potuzhniy-bot.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now ultra-potuzhniy-bot
+journalctl -u ultra-potuzhniy-bot -f
+```
+
+On the first start it installs its download tools into `libs/` (about 180 MB, a
+few seconds). Build the binary on another machine rather than on a small
+server: a release build keeps every core busy for minutes. The one CI builds on
+`ubuntu-24.04` needs glibc 2.39 or newer.
+
+### Automatic deploys
+
+`.github/workflows/ci.yaml` checks every push and pull request (format, Clippy,
+tests). On `main` it also builds the release binary, and
+`.github/workflows/deploy.yaml` then sends it to the server, where
+[`deploy/deploy.sh`](deploy/deploy.sh) puts it live: it checks the binary
+against its sha256, keeps the previous one, restarts the service and waits up to
+a minute for the bot to log `running as @…`. If that does not happen, the previous
+binary goes back and the deploy fails. Logs are in `/var/log/ultra-telegram-bot-deploy/`;
+the live commit is in `/opt/ultra-telegram-bot/REVISION`.
+
+- A commit message containing `[skip deploy]` is left out; the next push takes it along.
+- To go back to an older build, re-run its Deploy run in the Actions tab
+  (CI keeps the binaries for 30 days).
+- Deploys replace only the binary. A change to the unit or to `deploy.sh` is
+  copied to the server by hand.
+
+The workflow connects with a key that may run only the script. On the server, in
+`/root/.ssh/authorized_keys`:
+
+```
+restrict,command="/opt/ultra-telegram-bot/deploy.sh" ssh-ed25519 AAAA… github-actions-deploy@ultra-telegram-bot
+```
+
+`restrict` turns off the shell, port forwarding and the rest; the forced command
+gets what the client asked to run as `SSH_ORIGINAL_COMMAND`, and accepts only a
+full commit sha and the binary's sha256, with the binary on stdin. The GitHub
+environment `production` holds three secrets: `DEPLOY_HOST` (the server's
+address), `DEPLOY_KNOWN_HOSTS` (its line `<address> ssh-ed25519 …`) and
+`DEPLOY_SSH_KEY` (the private key). The address stays out of this repository.
+To replace the key, swap the public half on the server and the secret.
+
 ## Development
 
 ```sh

@@ -1,0 +1,68 @@
+name: Deploy
+
+# Puts the binary CI built for each push to main on the server, once CI has
+# passed. A commit message with [skip deploy] stays out; the next push takes it
+# along. Re-running an older Deploy run puts that build back (within the 30
+# days CI keeps its binaries).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+# One deploy at a time, never cancelled halfway; a newer one waiting replaces
+# an older one waiting
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to production
+    # workflow_run also fires for pull requests (from forks too, whose branch
+    # may be called main): only a successful push to this repository counts
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      !contains(github.event.workflow_run.head_commit.message, '[skip deploy]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Holds the secrets: the server's address stays out of this public repository
+    environment:
+      name: production
+    permissions:
+      # To fetch the binary from the CI run
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ultra-potuzhniy-bot-linux-x86_64
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: build
+
+      - name: Deploy over SSH
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::Set DEPLOY_HOST, DEPLOY_KNOWN_HOSTS and DEPLOY_SSH_KEY in the production environment"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy
+          sum=$(sha256sum build/ultra-potuzhniy-bot | cut -d' ' -f1)
+          # The key can only run deploy/deploy.sh, which takes the commit sha
+          # and the binary's sha256, and the binary on stdin (README,
+          # "Automatic deploys")
+          ssh -i ~/.ssh/deploy -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
+            "root@$DEPLOY_HOST" "$SHA $sum" < build/ultra-potuzhniy-bot
