@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use libsql::{Builder, Connection, params};
+use anyhow::{Context, Result, bail};
+use libsql::{Builder, Connection, Row, params};
 
 use crate::tag_message::TagMessage;
 
@@ -23,7 +23,68 @@ const SCHEMA: &str = "
         user_id INTEGER NOT NULL,
         PRIMARY KEY (chat_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS access (
+        chat_id    INTEGER PRIMARY KEY,
+        title      TEXT    NOT NULL DEFAULT '',
+        status     TEXT    NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
 ";
+
+/// Lets in the groups the bot served before it had an access list. Their
+/// names are not known yet: they are filled in as the groups write.
+const SEED_ACCESS: &str = "
+    INSERT OR IGNORE INTO access (chat_id, status)
+    SELECT chat_id, 'allowed' FROM tag_messages WHERE chat_id < 0
+    UNION SELECT chat_id, 'allowed' FROM sticker_packs WHERE chat_id < 0
+    UNION SELECT chat_id, 'allowed' FROM game_optouts WHERE chat_id < 0;
+    PRAGMA user_version = 1;
+";
+
+/// Whether a chat may use the bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// The owner was asked and has not decided.
+    Pending,
+    Allowed,
+    Denied,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+        }
+    }
+
+    fn parse(status: &str) -> Result<Self> {
+        match status {
+            "pending" => Ok(Self::Pending),
+            "allowed" => Ok(Self::Allowed),
+            "denied" => Ok(Self::Denied),
+            _ => bail!("stored access status `{status}` is unreadable"),
+        }
+    }
+}
+
+/// A group or a person on the access list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    pub chat_id: i64,
+    /// The name of the group or of the person; empty when not known yet.
+    pub title: String,
+    pub status: Status,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used from the next commits on"))]
+impl Access {
+    /// Telegram numbers groups below zero and people above.
+    pub fn is_group(&self) -> bool {
+        self.chat_id < 0
+    }
+}
 
 /// The sticker pack of a group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +115,22 @@ impl Store {
             .await
             .context("cannot create the database tables")?;
 
-        Ok(Self { connection })
+        let store = Self { connection };
+        // Version 0 is a database from before the access list, or a new one.
+        if store.version().await? == 0 {
+            store
+                .connection
+                .execute_batch(SEED_ACCESS)
+                .await
+                .context("cannot start the access list")?;
+        }
+        Ok(store)
+    }
+
+    async fn version(&self) -> Result<i64> {
+        let mut rows = self.connection.query("PRAGMA user_version", ()).await?;
+        let row = rows.next().await?.context("the database has no version")?;
+        Ok(row.get(0)?)
     }
 
     /// The tag message of the group, or `None` if it never set one.
@@ -164,9 +240,111 @@ impl Store {
     }
 }
 
+/// The access list: who may use the bot.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from the next commits on"))]
+impl Store {
+    /// Where the chat stands, or `None` if it never asked.
+    pub async fn access(&self, chat_id: i64) -> Result<Option<Access>> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT chat_id, title, status FROM access WHERE chat_id = ?1",
+                params![chat_id],
+            )
+            .await?;
+        rows.next().await?.as_ref().map(read_access).transpose()
+    }
+
+    /// Records that the chat waits for the owner's decision. Returns `false`,
+    /// changing nothing, when the chat is on the list already.
+    pub async fn request_access(&self, chat_id: i64, title: &str) -> Result<bool> {
+        let added = self
+            .connection
+            .execute(
+                "INSERT INTO access (chat_id, title, status) VALUES (?1, ?2, 'pending')
+                 ON CONFLICT (chat_id) DO NOTHING",
+                params![chat_id, title],
+            )
+            .await?;
+        Ok(added > 0)
+    }
+
+    /// Changes where a chat on the list stands. Returns `false` when it is not on the list.
+    pub async fn set_access(&self, chat_id: i64, status: Status) -> Result<bool> {
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE access SET status = ?2, updated_at = unixepoch() WHERE chat_id = ?1",
+                params![chat_id, status.as_str()],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// Takes the chat off the list. Returns `false` when it was not there.
+    pub async fn forget_access(&self, chat_id: i64) -> Result<bool> {
+        let removed = self
+            .connection
+            .execute("DELETE FROM access WHERE chat_id = ?1", params![chat_id])
+            .await?;
+        Ok(removed > 0)
+    }
+
+    pub async fn rename_access(&self, chat_id: i64, title: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE access SET title = ?2 WHERE chat_id = ?1",
+                params![chat_id, title],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Carries the place of `from` on the list over to `to`: a group that
+    /// becomes a supergroup gets a new id.
+    pub async fn move_access(&self, from: i64, to: i64) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE OR REPLACE access SET chat_id = ?2 WHERE chat_id = ?1",
+                params![from, to],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The whole list: those who wait first, then the allowed, then the
+    /// denied; among each, groups before people, by name.
+    pub async fn access_list(&self) -> Result<Vec<Access>> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT chat_id, title, status FROM access
+                 ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'allowed' THEN 1 ELSE 2 END,
+                          chat_id > 0, title, chat_id",
+                (),
+            )
+            .await?;
+
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().await? {
+            list.push(read_access(&row)?);
+        }
+        Ok(list)
+    }
+}
+
+fn read_access(row: &Row) -> Result<Access> {
+    let status: String = row.get(2)?;
+    Ok(Access {
+        chat_id: row.get(0)?,
+        title: row.get(1)?,
+        status: Status::parse(&status)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Pack, Store};
+    use super::{Pack, Status, Store};
     use crate::tag_message::{MediaKind, TagMessage};
 
     fn text(text: &str) -> TagMessage {
@@ -233,6 +411,133 @@ mod tests {
 
         assert_eq!(store.opted_out(-1).await.unwrap(), [6]);
         assert_eq!(store.opted_out(-2).await.unwrap(), [5]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_unknown_until_it_asks() {
+        let store = Store::open(":memory:").await.unwrap();
+        assert_eq!(store.access(-100).await.unwrap(), None);
+
+        assert!(store.request_access(-100, "Group").await.unwrap());
+
+        let access = store.access(-100).await.unwrap().unwrap();
+        assert_eq!(
+            (access.title.as_str(), access.status),
+            ("Group", Status::Pending)
+        );
+        assert!(access.is_group());
+    }
+
+    #[tokio::test]
+    async fn asking_twice_records_one_request_and_keeps_the_decision() {
+        let store = Store::open(":memory:").await.unwrap();
+
+        assert!(store.request_access(5, "Ann").await.unwrap());
+        assert!(store.set_access(5, Status::Denied).await.unwrap());
+        assert!(!store.request_access(5, "Ann").await.unwrap());
+
+        let access = store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Denied);
+        assert!(!access.is_group());
+    }
+
+    #[tokio::test]
+    async fn a_decision_about_an_unknown_chat_changes_nothing() {
+        let store = Store::open(":memory:").await.unwrap();
+
+        assert!(!store.set_access(-100, Status::Allowed).await.unwrap());
+        assert!(!store.forget_access(-100).await.unwrap());
+
+        assert_eq!(store.access_list().await.unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_chat_is_unknown_again() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.request_access(-100, "Group").await.unwrap();
+
+        assert!(store.forget_access(-100).await.unwrap());
+
+        assert_eq!(store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_chat_can_be_renamed() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.request_access(-100, "Old").await.unwrap();
+
+        store.rename_access(-100, "New").await.unwrap();
+
+        assert_eq!(store.access(-100).await.unwrap().unwrap().title, "New");
+    }
+
+    #[tokio::test]
+    async fn the_list_puts_requests_first_and_groups_before_people() {
+        let store = Store::open(":memory:").await.unwrap();
+        for (chat_id, title, status) in [
+            (5, "Ann", Status::Allowed),
+            (-100, "B group", Status::Allowed),
+            (-200, "A group", Status::Pending),
+            (6, "Bob", Status::Denied),
+            (-300, "A group too", Status::Allowed),
+        ] {
+            store.request_access(chat_id, title).await.unwrap();
+            store.set_access(chat_id, status).await.unwrap();
+        }
+
+        let list = store.access_list().await.unwrap();
+
+        let order: Vec<i64> = list.iter().map(|access| access.chat_id).collect();
+        assert_eq!(order, [-200, -300, -100, 5, 6]);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_becomes_a_supergroup_keeps_its_access() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.request_access(-100, "Group").await.unwrap();
+        store.set_access(-100, Status::Allowed).await.unwrap();
+
+        store.move_access(-100, -1001).await.unwrap();
+
+        assert_eq!(store.access(-100).await.unwrap(), None);
+        let moved = store.access(-1001).await.unwrap().unwrap();
+        assert_eq!(
+            (moved.title.as_str(), moved.status),
+            ("Group", Status::Allowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn groups_the_bot_already_serves_are_allowed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot.db");
+        let pack = Pack {
+            name: "pack".to_owned(),
+            owner_id: 5,
+        };
+        {
+            let old = Store::open(&path).await.unwrap();
+            old.set_tag_message(-100, &text("hi")).await.unwrap();
+            old.set_pack(-200, &pack).await.unwrap();
+            old.toggle_playing(-300, 5).await.unwrap();
+            // What a database of the version before the access list looks like.
+            old.connection
+                .execute_batch("DELETE FROM access; PRAGMA user_version = 0")
+                .await
+                .unwrap();
+        }
+
+        let reopened = Store::open(&path).await.unwrap();
+        for chat_id in [-100, -200, -300] {
+            let access = reopened.access(chat_id).await.unwrap().unwrap();
+            assert_eq!(access.status, Status::Allowed, "{chat_id}");
+        }
+        assert_eq!(reopened.access_list().await.unwrap().len(), 3);
+
+        reopened.forget_access(-100).await.unwrap();
+        drop(reopened);
+        let again = Store::open(&path).await.unwrap();
+        assert_eq!(again.access(-100).await.unwrap(), None);
     }
 
     #[tokio::test]
