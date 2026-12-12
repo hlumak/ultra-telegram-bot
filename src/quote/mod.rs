@@ -73,6 +73,8 @@ const LONGEST_NAME: usize = 32;
 const LONGEST_TAG: usize = 16;
 /// An emoji is a hundred pixels across; a picture far larger is not one.
 const LARGEST_STATUS: u32 = 1024;
+/// A profile photo is far smaller than this, even its largest size.
+const LARGEST_PHOTO: u32 = 1280;
 
 const BUBBLE: Color = Color::rgb(0x24, 0x2B, 0x3A);
 const WHITE: Color = Color::rgb(0xFF, 0xFF, 0xFF);
@@ -158,17 +160,19 @@ pub enum Content {
         image: Image,
     },
     /// A voice message. The bars are 0 to 31 high, however many there are;
-    /// without any, the bars are all low.
+    /// without any, the bars are all low. The `caption` may be empty.
     Voice {
         waveform: Vec<u8>,
         duration: String,
+        caption: String,
     },
     /// An icon, a line next to it and a smaller line under that, which may
-    /// be empty.
+    /// be empty, as the `caption` under them all may.
     Card {
         icon: Icon,
         title: String,
         detail: String,
+        caption: String,
     },
     Poll {
         question: String,
@@ -214,8 +218,8 @@ impl Content {
 /// their `widths`: the first that is wide enough for a bubble, or else the
 /// widest. `None` if there are none.
 pub fn fitting(widths: &[u32]) -> Option<usize> {
-    /// A bubble is 340 units wide, and a unit is about a pixel and a half.
-    const ENOUGH: u32 = 320;
+    /// A bubble is 340 units wide, and a unit is up to a pixel and a half.
+    const ENOUGH: u32 = 512;
     widths
         .iter()
         .position(|width| *width >= ENOUGH)
@@ -273,7 +277,7 @@ pub fn render(quotes: &[Quote]) -> Result<Sticker> {
         .collect();
     let images: Vec<Option<Pixmap>> = quotes
         .iter()
-        .map(|quote| quote.content.image().and_then(content::decode))
+        .map(|quote| content::decode(&quote.content))
         .collect();
 
     // Laid out twice: once to learn how large the quote is, and once more at
@@ -584,7 +588,11 @@ fn draw_photo(pen: &mut Pen, canvas: &mut Pixmap, author: &Author, top: f32, sca
         return;
     };
 
-    if let Some(photo) = author.photo.as_deref().and_then(decode_photo) {
+    if let Some(photo) = author
+        .photo
+        .as_deref()
+        .and_then(|photo| decode_photo(photo, LARGEST_PHOTO))
+    {
         // The picture is squeezed into the square the circle is inscribed in.
         let (width, height) = (f32::from(photo.1), f32::from(photo.2));
         let transform =
@@ -626,7 +634,7 @@ fn decode_status(author: &Author) -> Option<Pixmap> {
     let status = author.status.as_ref()?;
     let Some((colors, width, height)) = decode_webp(&status.image, LARGEST_STATUS) else {
         // An opaque preview has no silhouette to color.
-        return decode_photo(&status.image).map(|(picture, _, _)| picture);
+        return decode_photo(&status.image, LARGEST_STATUS).map(|(picture, _, _)| picture);
     };
 
     let tint = author.color();
@@ -877,6 +885,7 @@ mod tests {
         let content = Content::Voice {
             waveform,
             duration: "0:07".to_owned(),
+            caption: String::new(),
         };
         with_content(quote(2, "Hlumak", ""), content)
     }
@@ -886,6 +895,7 @@ mod tests {
             icon,
             title: title.to_owned(),
             detail: detail.to_owned(),
+            caption: String::new(),
         };
         with_content(quote(2, "Hlumak", ""), content)
     }
@@ -1319,7 +1329,8 @@ mod tests {
 
     #[test]
     fn a_picture_is_drawn_from_the_first_size_that_is_wide_enough() {
-        assert_eq!(fitting(&[90, 320, 1280]), Some(1));
+        assert_eq!(fitting(&[90, 320, 800, 1280]), Some(2));
+        assert_eq!(fitting(&[90, 320]), Some(1));
         assert_eq!(fitting(&[90, 160]), Some(1));
         assert_eq!(fitting(&[160, 90]), Some(0));
         assert_eq!(fitting(&[]), None);
@@ -1485,6 +1496,45 @@ mod tests {
     }
 
     #[test]
+    fn the_caption_of_a_file_or_a_voice_message_stands_under_it() {
+        let captioned = |mut quote: Quote| {
+            match &mut quote.content {
+                Content::Card { caption, .. } | Content::Voice { caption, .. } => {
+                    *caption = "підпишіть до п'ятниці".to_owned();
+                }
+                _ => unreachable!(),
+            }
+            quote
+        };
+        for bare in [
+            card(Icon::File, "договір.pdf", "1,4 КБ"),
+            voice(vec![9; 40]),
+        ] {
+            let (without, with) = (
+                render(std::slice::from_ref(&bare)).unwrap(),
+                render(&[captioned(bare)]).unwrap(),
+            );
+            assert!(count(&with, WHITE) > count(&without, WHITE) + 100);
+            let (words, drawing) = (
+                last_row_of(&with, WHITE).unwrap(),
+                last_row_of(&with, VIOLET).unwrap(),
+            );
+            assert!(
+                words > drawing,
+                "the caption ends at {words}, under {drawing}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sticker_far_larger_than_stickers_are_is_not_decoded() {
+        assert_eq!(
+            render(&[sticker(picture(600, 600, GREEN))]).unwrap(),
+            render(&[quote(1, "Ann", "😀 Стікер")]).unwrap()
+        );
+    }
+
+    #[test]
     fn each_icon_is_a_drawing_of_its_own() {
         let icons = [
             Icon::Audio,
@@ -1527,7 +1577,8 @@ mod tests {
         let card = Content::Card {
             icon: Icon::File,
             title: long.clone(),
-            detail: long,
+            detail: long.clone(),
+            caption: long,
         };
         for content in [poll, card] {
             let shown = render(&[with_content(quote(1, "Ann", ""), content)]).unwrap();

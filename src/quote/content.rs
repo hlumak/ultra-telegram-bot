@@ -65,6 +65,10 @@ const RING_LINE: f32 = 1.5;
 const OPTION_GAP: f32 = 6.0;
 /// A picture wider or higher than this is not worth the memory it takes.
 const LARGEST_PICTURE: u32 = 2560;
+/// Telegram makes the pictures of photos and the previews itself, and keeps
+/// them small. A sticker is whatever its sender made, and is never wider or
+/// higher than this.
+const LARGEST_STICKER: u32 = 512;
 
 /// The content of one message, placed: how it is drawn and the room it takes
 /// inside the padding of its bubble.
@@ -74,6 +78,8 @@ pub(super) struct Placed<'a> {
     pub(super) height: f32,
     /// Drawn as it is, with no bubble behind it and no padding around it.
     pub(super) bare: bool,
+    /// What is written under a voice message or a card.
+    caption: Option<Block>,
 }
 
 enum Kind<'a> {
@@ -160,6 +166,7 @@ impl<'a> Placed<'a> {
                     width: side,
                     height: side,
                     bare: true,
+                    caption: None,
                 }
             }
             (Content::Sticker { .. }, Some(pixels)) => {
@@ -170,26 +177,35 @@ impl<'a> Placed<'a> {
                     width: own_width * fitted,
                     height: own_height * fitted,
                     bare: true,
+                    caption: None,
                 }
             }
             (Content::Round { image, .. } | Content::Sticker { image }, None) => {
                 Self::text(pen, &image.label, scale)
             }
-            (Content::Voice { waveform, duration }, _) => {
+            (
+                Content::Voice {
+                    waveform,
+                    duration,
+                    caption,
+                },
+                _,
+            ) => {
                 let (voice, width, height) = Voice::new(pen, waveform, duration, color, scale);
-                Self::boxed(Kind::Voice(voice), width, height)
+                Self::boxed(Kind::Voice(voice), width, height).over(pen, caption, scale)
             }
             (
                 Content::Card {
                     icon,
                     title,
                     detail,
+                    caption,
                 },
                 _,
             ) => {
                 let (card, width) = Card::new(pen, *icon, title, detail, color, scale);
                 let height = card.height;
-                Self::boxed(Kind::Card(card), width, height)
+                Self::boxed(Kind::Card(card), width, height).over(pen, caption, scale)
             }
             (Content::Poll { question, options }, _) => {
                 let (poll, width, height) = Poll::new(pen, question, options, scale);
@@ -205,7 +221,19 @@ impl<'a> Placed<'a> {
             width,
             height,
             bare: false,
+            caption: None,
         }
+    }
+
+    /// The same with `caption` written under it, if there is anything to write.
+    fn over(mut self, pen: &mut Pen, caption: &str, scale: f32) -> Self {
+        if !caption.trim().is_empty() {
+            let caption = words(pen, caption, scale);
+            self.width = self.width.max(caption.width);
+            self.height += CAPTION_GAP * scale + caption.height;
+            self.caption = Some(caption);
+        }
+        self
     }
 
     fn text(pen: &mut Pen, text: &str, scale: f32) -> Self {
@@ -256,6 +284,10 @@ impl<'a> Placed<'a> {
         scale: f32,
     ) {
         let (whole_width, whole_height) = (self.width, self.height);
+        if let Some(caption) = &mut self.caption {
+            let under = top + whole_height - caption.height;
+            pen.write(canvas, caption, left, under, WHITE);
+        }
         match &mut self.kind {
             Kind::Text(block) => pen.write(canvas, block, left, top, WHITE),
             Kind::Round { pixels, badge } => {
@@ -651,11 +683,17 @@ fn extent(pixels: &Pixmap) -> (f32, f32) {
     extent
 }
 
-/// The picture of a message, ready to draw. `None` if it is empty, is neither
-/// a WebP nor a JPEG, or is far too large.
-pub(super) fn decode(image: &Image) -> Option<Pixmap> {
-    let Some((colors, width, height)) = decode_webp(&image.bytes, LARGEST_PICTURE) else {
-        return decode_photo(&image.bytes).map(|(picture, _, _)| picture);
+/// The picture `content` is drawn from, ready to draw. `None` if it has
+/// none, or the picture is empty, is neither a WebP nor a JPEG, or is far
+/// too large.
+pub(super) fn decode(content: &Content) -> Option<Pixmap> {
+    let image: &Image = content.image()?;
+    let largest = match content {
+        Content::Sticker { .. } => LARGEST_STICKER,
+        _ => LARGEST_PICTURE,
+    };
+    let Some((colors, width, height)) = decode_webp(&image.bytes, largest) else {
+        return decode_photo(&image.bytes, largest).map(|(picture, _, _)| picture);
     };
     let mut picture = Pixmap::new(width, height)?;
     for (pixel, color) in picture
@@ -670,13 +708,13 @@ pub(super) fn decode(image: &Image) -> Option<Pixmap> {
 }
 
 /// The picture in a JPEG, with its width and height. `None` if it is not one
-/// or is far too large.
-pub(super) fn decode_photo(jpeg: &[u8]) -> Option<(Pixmap, u16, u16)> {
+/// or is wider or higher than `largest`.
+pub(super) fn decode_photo(jpeg: &[u8], largest: u32) -> Option<(Pixmap, u16, u16)> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
-    if u32::from(info.width) > LARGEST_PICTURE || u32::from(info.height) > LARGEST_PICTURE {
+    if u32::from(info.width) > largest || u32::from(info.height) > largest {
         return None;
     }
     let colors = decoder.decode().ok()?;

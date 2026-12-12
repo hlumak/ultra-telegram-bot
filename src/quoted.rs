@@ -65,6 +65,7 @@ pub fn held(message: &Message) -> (Content, Option<Preview>) {
         icon,
         title: title.to_owned(),
         detail,
+        caption: String::new(),
     };
 
     let content = match message.media() {
@@ -133,10 +134,17 @@ fn of_photo(photo: &Photo, caption: &str) -> (Content, Option<Preview>) {
 fn of_document(document: &Document, caption: &str) -> (Content, Option<Preview>) {
     use tl::enums::DocumentAttribute as Attribute;
 
-    let attributes = match &document.raw.document {
-        Some(tl::enums::Document::Document(raw)) => raw.attributes.as_slice(),
-        _ => &[],
+    // A file Telegram no longer keeps has nothing to say about itself.
+    let Some(tl::enums::Document::Document(raw)) = &document.raw.document else {
+        let gone = Content::Card {
+            icon: Icon::File,
+            title: texts::QUOTED_DOCUMENT.to_owned(),
+            detail: String::new(),
+            caption: caption.to_owned(),
+        };
+        return (gone, None);
     };
+    let attributes = raw.attributes.as_slice();
     let video = attributes.iter().find_map(|attribute| match attribute {
         Attribute::Video(video) => Some(video),
         _ => None,
@@ -170,6 +178,7 @@ fn of_document(document: &Document, caption: &str) -> (Content, Option<Preview>)
         Some(audio) if audio.voice => Content::Voice {
             waveform: audio.waveform.as_deref().map_or_else(Vec::new, unpacked),
             duration: length,
+            caption: caption.to_owned(),
         },
         Some(audio) => {
             let title = audio.title.as_deref().or(document.name());
@@ -181,6 +190,7 @@ fn of_document(document: &Document, caption: &str) -> (Content, Option<Preview>)
                 icon: Icon::Audio,
                 title: title.unwrap_or(texts::QUOTED_AUDIO).to_owned(),
                 detail,
+                caption: caption.to_owned(),
             }
         }
         None => {
@@ -190,6 +200,7 @@ fn of_document(document: &Document, caption: &str) -> (Content, Option<Preview>)
                 icon: Icon::File,
                 title: name.unwrap_or(texts::QUOTED_DOCUMENT).to_owned(),
                 detail: size.map_or_else(String::new, quote::size),
+                caption: caption.to_owned(),
             }
         }
     };

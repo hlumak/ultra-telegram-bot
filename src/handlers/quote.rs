@@ -552,12 +552,14 @@ fn without_picture(message: &Message, caption: &str) -> Content {
         icon,
         title: title.to_owned(),
         detail,
+        caption: caption.to_owned(),
     };
 
     if let Some(voice) = &message.voice {
         Content::Voice {
             waveform: made_up_waveform(&voice.file_unique_id),
             duration: quote::clock(voice.duration),
+            caption: caption.to_owned(),
         }
     } else if let Some(audio) = &message.audio {
         let title = audio.title.as_deref().or(audio.file_name.as_deref());
@@ -866,10 +868,20 @@ mod tests {
     }
 
     fn card(icon: Icon, title: &str, detail: &str) -> (Content, Option<String>) {
+        captioned_card(icon, title, detail, "")
+    }
+
+    fn captioned_card(
+        icon: Icon,
+        title: &str,
+        detail: &str,
+        caption: &str,
+    ) -> (Content, Option<String>) {
         let card = Content::Card {
             icon,
             title: title.to_owned(),
             detail: detail.to_owned(),
+            caption: caption.to_owned(),
         };
         (card, None)
     }
@@ -894,7 +906,7 @@ mod tests {
             caption: caption.to_owned(),
         };
 
-        let three = sizes(&[(90, "s"), (320, "m"), (1280, "l")]);
+        let three = sizes(&[(90, "s"), (320, "n"), (800, "m"), (1280, "l")]);
         assert_eq!(
             held(&format!(r#"{three},"caption":"море""#)),
             (picture("море"), Some("m".to_owned()))
@@ -992,10 +1004,12 @@ mod tests {
         assert_eq!(made_up_waveform("a").len(), 32);
         assert!(made_up_waveform("a").iter().all(|bar| *bar <= 31));
 
-        let voice = r#""voice":{"file_id":"v","file_unique_id":"a","duration":83}"#;
+        let voice = r#""voice":{"file_id":"v","file_unique_id":"a","duration":83},
+            "caption":"послухай""#;
         let expected = Content::Voice {
             waveform: made_up_waveform("a"),
             duration: "1:23".to_owned(),
+            caption: "послухай".to_owned(),
         };
         assert_eq!(held(voice), (expected, None));
     }
@@ -1023,7 +1037,7 @@ mod tests {
                 r#""document":{"file_id":"d","file_unique_id":"u","file_name":"звіт.pdf","file_size":1434},
                 "caption":"ось""#
             ),
-            card(Icon::File, "звіт.pdf", "1,4 КБ")
+            captioned_card(Icon::File, "звіт.pdf", "1,4 КБ", "ось")
         );
         assert_eq!(
             held(r#""document":{"file_id":"d","file_unique_id":"u"}"#),

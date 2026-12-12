@@ -115,7 +115,8 @@ impl Members {
         let (mut messages, previews): (Vec<Fetched>, Vec<Option<Preview>>) = found
             .into_iter()
             .flatten()
-            .filter(|message| message.action().is_none())
+            // A deleted message comes back empty, and a notice is not something said.
+            .filter(|message| matches!(message.raw, tl::enums::Message::Message(_)))
             .map(|message| {
                 let sender = message.sender();
                 let author_id = sender
@@ -153,7 +154,8 @@ impl Members {
         while let Some(downloaded) = downloads.join_next().await {
             // A picture that cannot be had stays empty, and its label is drawn.
             if let Ok((index, Some(bytes))) = downloaded {
-                let content = messages[index].content.clone();
+                let empty = Content::Text(String::new());
+                let content = std::mem::replace(&mut messages[index].content, empty);
                 messages[index].content = content.with_image(bytes);
             }
         }
