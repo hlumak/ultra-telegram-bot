@@ -13,6 +13,7 @@ frankenstein = { version = "0.54", features = ["client-reqwest"] }
 grammers-client = "0.12"
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
 image-webp = "0.2"
+jiff = "0.2"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 reqwest = { version = "0.13", features = ["multipart", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }

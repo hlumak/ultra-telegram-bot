@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use grammers_client::peer::Peer;
 use grammers_client::sender::SenderPoolFatHandle;
 use grammers_client::session::storages::SqliteSession;
@@ -20,6 +20,7 @@ use crate::config::MtprotoConfig;
 use crate::mentions::Member;
 use crate::quote::Content;
 use crate::quoted::{self, Preview};
+use crate::trokhym::{Present, Said};
 
 /// A message of a group, as far as a quote needs it.
 pub struct Fetched {
@@ -34,6 +35,12 @@ pub struct Fetched {
     /// What the message holds, with its picture already fetched if it has one.
     pub content: Content,
 }
+
+/// How many messages Telegram is asked about at once.
+const AT_ONCE: i32 = 100;
+/// How many times the messages after a moment are asked for: what follows
+/// may be deleted, or hold no words.
+const READS: usize = 5;
 
 pub struct Members {
     client: Client,
@@ -104,6 +111,86 @@ impl Members {
             });
         }
         Ok(members)
+    }
+
+    /// Everybody in the group with this Bot API chat id, bots among them.
+    pub async fn present(&self, chat_id: i64) -> Result<Vec<Present>> {
+        let peer = self.peer(chat_id).await?;
+        let mut participants = self.client.iter_participants(peer);
+        let mut present = Vec::new();
+
+        while let Some(participant) = participants.next().await? {
+            let user = participant.user;
+            if user.deleted() {
+                continue;
+            }
+            present.push(Present {
+                name: user.full_name(),
+                username: user.username().map(str::to_owned),
+                bot: user.is_bot(),
+            });
+        }
+        Ok(present)
+    }
+
+    /// What was said in the supergroup from the moment `since` on, in seconds
+    /// of Unix time, oldest first and `at_most` of it. `newest` is the id of
+    /// its latest message. Messages without words are left out.
+    pub async fn since(
+        &self,
+        chat_id: i64,
+        since: i64,
+        newest: i32,
+        at_most: usize,
+    ) -> Result<Vec<Said>> {
+        let peer = self.peer(chat_id).await?;
+        // Only a supergroup numbers its own messages, in the order they came.
+        if peer.id.kind() != PeerKind::Channel {
+            bail!("the past of {chat_id} cannot be read: it is not a supergroup");
+        }
+
+        let mut search = Search::new(newest, since);
+        while let Some(ids) = search.asks() {
+            let found = self.client.get_messages_by_id(peer, &ids).await?;
+            let dated: Vec<(i32, i64)> = (found.into_iter().flatten())
+                .map(|message| (message.id(), message.date().as_second()))
+                .collect();
+            if !search.narrow(&dated) {
+                break;
+            }
+        }
+        let mut next = search.low;
+
+        let mut said = Vec::new();
+        for _ in 0..READS {
+            if next > newest || said.len() >= at_most {
+                break;
+            }
+            let ids: Vec<i32> = (next..=newest).take(AT_ONCE as usize).collect();
+            next = next.saturating_add(AT_ONCE);
+            let found = self.client.get_messages_by_id(peer, &ids).await?;
+
+            for message in found.into_iter().flatten() {
+                let at = message.date().as_second();
+                let text = message.text().trim();
+                let spoken = matches!(message.raw, tl::enums::Message::Message(_));
+                if !spoken || at < since || text.is_empty() {
+                    continue;
+                }
+                let author = match message.sender() {
+                    Some(Peer::User(user)) => user.full_name(),
+                    Some(other) => other.name().unwrap_or_default().to_owned(),
+                    None => String::new(),
+                };
+                said.push(Said {
+                    at,
+                    author,
+                    text: text.to_owned(),
+                });
+            }
+        }
+        said.truncate(at_most);
+        Ok(said)
     }
 
     /// The messages of the group with these ids, in the order asked for.
@@ -196,5 +283,104 @@ impl Members {
         self.known_peers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The search for the first message written at a moment or later, among
+/// those numbered from 1 to the newest.
+///
+/// Messages are numbered in the order they came, so each answer narrows the
+/// search a hundredfold: a million messages take three. It ends within a
+/// hundred messages before the one looked for.
+struct Search {
+    /// The message looked for is one of `low..=high`; `high` is one past the
+    /// newest message if there is none.
+    low: i32,
+    high: i32,
+    /// The moment, in seconds of Unix time.
+    since: i64,
+}
+
+impl Search {
+    fn new(newest: i32, since: i64) -> Self {
+        Self {
+            low: 1,
+            high: newest.saturating_add(1),
+            since,
+        }
+    }
+
+    /// The ids of the messages to ask about next. `None` once the search is over.
+    fn asks(&self) -> Option<Vec<i32>> {
+        let step = (self.high - self.low) / AT_ONCE;
+        (step > 0).then(|| (0..AT_ONCE).map(|nth| self.low + nth * step).collect())
+    }
+
+    /// Narrows the search by when the messages asked about were written:
+    /// `found` holds the id and the moment of each that is not deleted.
+    /// `false` if all of them are, which leaves nothing to go on.
+    fn narrow(&mut self, found: &[(i32, i64)]) -> bool {
+        let earlier = (found.iter().filter(|(_, at)| *at < self.since))
+            .map(|(id, _)| *id)
+            .max();
+        let later = (found.iter().filter(|(_, at)| *at >= self.since))
+            .map(|(id, _)| *id)
+            .min();
+        self.low = earlier.map_or(self.low, |id| self.low.max(id + 1));
+        self.high = later.map_or(self.high, |id| self.high.min(id));
+        earlier.is_some() || later.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Search;
+
+    /// Looks for `since` among `newest` messages, the message `id` written at
+    /// the moment `id * 10` and every third one deleted. Gives where the
+    /// search ended and how many times the messages were asked about.
+    fn looked_for(newest: i32, since: i64) -> (i32, usize) {
+        let mut search = Search::new(newest, since);
+        let mut asked = 0;
+        while let Some(ids) = search.asks() {
+            asked += 1;
+            assert!(
+                ids.len() <= 100,
+                "{} messages asked about at once",
+                ids.len()
+            );
+            let found: Vec<(i32, i64)> = ids
+                .into_iter()
+                .filter(|id| id % 3 != 0 && (1..=newest).contains(id))
+                .map(|id| (id, i64::from(id) * 10))
+                .collect();
+            if !search.narrow(&found) {
+                break;
+            }
+        }
+        (search.low, asked)
+    }
+
+    #[test]
+    fn a_moment_is_found_among_a_million_messages_in_a_few_answers() {
+        let (found, asked) = looked_for(1_000_000, 4_567_890);
+        assert!((456_689..=456_789).contains(&found), "{found}");
+        assert!(asked <= 4, "asked {asked} times");
+    }
+
+    #[test]
+    fn a_moment_before_the_first_message_is_the_first_message() {
+        assert_eq!(looked_for(1_000_000, 0).0, 1);
+    }
+
+    #[test]
+    fn a_moment_after_the_last_message_is_past_it() {
+        let (found, _) = looked_for(5000, 1_000_000);
+        assert!((4901..=5001).contains(&found), "{found}");
+    }
+
+    #[test]
+    fn a_short_chat_is_read_from_its_start() {
+        assert_eq!(looked_for(40, 300), (1, 0));
     }
 }

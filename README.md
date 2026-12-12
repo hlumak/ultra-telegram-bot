@@ -141,6 +141,15 @@ nothing about the bot, its owner or its server, so there is nothing he can be
 talked into giving away. What he says goes out as plain text, and a username in
 it tags nobody.
 
+With `API_ID` and `API_HASH` set he knows more of a group. He is told who is in
+it, bots among them (the first hundred names and usernames, asked of Telegram
+once an hour), and these go to Anthropic too. In a supergroup he can also read
+its past when asked about it ("what did we talk about a year ago"): the model
+names a date, and up to 80 text messages from that moment on, 300 characters of
+each, are read from Telegram and sent to it, at most twice for one answer.
+Nothing of this is stored. Such an answer costs one more request to the model
+for each reading.
+
 ## Who may use the bot
 
 Out of the box anyone can add the bot to a group or write to it. Set `ADMIN_ID`

@@ -1,16 +1,18 @@
 //! Трохим in a group: remembers what is said and answers when he is called.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use frankenstein::types::{ChatAction, Message};
-use tracing::{error, info};
+use anyhow::{Result, bail};
+use frankenstein::types::{ChatAction, ChatType, Message};
+use serde_json::{Value, json};
+use tracing::{error, info, warn};
 
 use crate::app::{App, Talk};
 use crate::handlers::download::text_of;
-use crate::llm::Reply;
+use crate::llm::{Call, Llm, Reply, Step};
+use crate::members::Members;
 use crate::telegram::{Target, is_group, reply_plain, with_chat_action};
-use crate::trokhym::{self, Memory};
+use crate::trokhym::{self, Memory, Said};
 
 /// Remembers a plain message of a group and, when it calls Трохим, answers
 /// it. A failure is logged and the chat hears nothing: he is not worth an
@@ -49,15 +51,29 @@ pub async fn hear(app: &App, message: &Message) {
     }
 }
 
+/// How many times he reads the past of a chat for one answer.
+const LOOKUPS: usize = 2;
+
 /// Asks the model for his answer to `message` and sends it.
 async fn answer(app: &App, talk: &Talk, message: &Message) -> Result<()> {
     let chat_id = message.chat.id;
-    let request = trokhym::request(&talk.memory.transcript(chat_id));
+    let people = people(app, talk, chat_id).await;
+    let now = (SystemTime::now().duration_since(UNIX_EPOCH))
+        .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
+    let request = trokhym::request(now, &people, &talk.memory.transcript(chat_id));
+    // Only a supergroup has a past that can be read.
+    let past = (app.members.as_ref())
+        .filter(|_| message.chat.type_field == ChatType::Supergroup)
+        .map(|members| Read {
+            members,
+            chat_id,
+            newest: message.message_id,
+        });
     let reply = with_chat_action(
         &app.bot,
         Target::of(message),
         ChatAction::Typing,
-        talk.llm.reply(trokhym::PERSONA, &request),
+        spoken(&talk.llm, &request, past),
     )
     .await?;
 
@@ -68,6 +84,103 @@ async fn answer(app: &App, talk: &Talk, message: &Message) -> Result<()> {
     let sent = reply_plain(&app.bot, message, &text).await?;
     talk.memory.said(chat_id, sent, &text);
     Ok(())
+}
+
+/// His answer to `request`. With `past`, which gives what was said in the
+/// chat from a moment on, the model may read the chat before it answers.
+async fn spoken(llm: &Llm, request: &str, past: Option<impl Past>) -> Result<Reply> {
+    let Some(past) = past else {
+        return llm.reply(trokhym::PERSONA, request).await;
+    };
+    let tools = trokhym::tools();
+    let mut messages = vec![json!({"role": "user", "content": request})];
+
+    for lookup in 0..=LOOKUPS {
+        let asking = Some((&tools, lookup < LOOKUPS));
+        let conversation = Value::from(messages.clone());
+        match llm.turn(trokhym::PERSONA, &conversation, asking).await? {
+            Step::Said(reply) => return Ok(reply),
+            Step::Asked { turn, calls } => {
+                let mut results = Vec::new();
+                for call in &calls {
+                    results.push(call.result(&read(&past, call).await));
+                }
+                messages.push(turn);
+                messages.push(json!({"role": "user", "content": results}));
+            }
+        }
+    }
+    bail!("the model went on asking for the past instead of answering")
+}
+
+/// What the tool the model asked for gives it. A failure is told to the
+/// model in his words: he answers either way.
+async fn read(past: &impl Past, call: &Call) -> String {
+    let since = (call.name == trokhym::READ_CHAT)
+        .then(|| trokhym::read_from(&call.input))
+        .flatten();
+    let Some(since) = since else {
+        return trokhym::NO_SUCH_DATE.to_owned();
+    };
+    match past.since(since).await {
+        Ok(said) => trokhym::past(&said),
+        Err(error) => {
+            warn!("the past of a chat cannot be read: {error:#}");
+            trokhym::PAST_UNREADABLE.to_owned()
+        }
+    }
+}
+
+/// What tells him the past of a chat.
+trait Past {
+    /// What was said from the moment `since` on, in seconds of Unix time.
+    fn since(&self, since: i64) -> impl Future<Output = Result<Vec<Said>>> + Send;
+}
+
+/// The past of a supergroup, read from Telegram.
+struct Read<'a> {
+    members: &'a Members,
+    chat_id: i64,
+    /// The id of the latest message of the chat.
+    newest: i32,
+}
+
+impl Past for Read<'_> {
+    async fn since(&self, since: i64) -> Result<Vec<Said>> {
+        info!(chat = self.chat_id, since, "Трохим reads the past");
+        (self.members)
+            .since(self.chat_id, since, self.newest, trokhym::PAST_AT_MOST)
+            .await
+    }
+}
+
+/// Who is in the chat besides him, as the request names them: asked of
+/// Telegram once in a while. Empty when that cannot be known, which is no
+/// reason for him to stay silent.
+async fn people(app: &App, talk: &Talk, chat_id: i64) -> String {
+    let now = Instant::now();
+    if let Some(known) = talk.memory.people(chat_id, now) {
+        return known;
+    }
+    let Some(members) = &app.members else {
+        return String::new();
+    };
+    let people = match members.present(chat_id).await {
+        Ok(mut present) => {
+            present.retain(|person| {
+                (person.username.as_deref())
+                    .is_none_or(|username| !username.eq_ignore_ascii_case(&app.bot_username))
+            });
+            trokhym::roster(&present)
+        }
+        Err(error) => {
+            warn!(chat = chat_id, "cannot tell who is in the chat: {error:#}");
+            String::new()
+        }
+    };
+    // A failure is remembered too: the chat is not asked about on every answer.
+    talk.memory.meet(chat_id, people.clone(), now);
+    people
 }
 
 /// His turn to speak in a chat: over when dropped, however the answer went.
@@ -84,8 +197,13 @@ impl Drop for Turn<'_> {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Result;
     use frankenstein::types::Message;
-    use serde_json::Value;
+    use serde_json::{Value, json};
+
+    use super::{Past, spoken};
+    use crate::llm::{Llm, Reply};
+    use crate::trokhym::Said;
 
     use crate::testing::{
         ANSWER, NOTHING, SENT, Server, app, app_that_talks, body, group_message, method,
@@ -114,6 +232,83 @@ mod tests {
                 "chat":{{"id":-100,"type":"supergroup","title":"Group"}},
                 "from":{{"id":1,"is_bot":true,"first_name":"Bot"}},"text":"…"}}"#
         )
+    }
+
+    /// A past in which Влад wrote once, at the very moment asked about.
+    struct Told;
+
+    impl Past for Told {
+        fn since(&self, since: i64) -> impl Future<Output = Result<Vec<Said>>> + Send {
+            std::future::ready(Ok(vec![Said {
+                at: since,
+                author: "Влад".to_owned(),
+                text: "їду на море".to_owned(),
+            }]))
+        }
+    }
+
+    /// The model asking to read the chat from a date.
+    const ASKS: (u16, &str) = (
+        200,
+        r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"read_chat",
+            "input":{"date":"2023-11-15"}}],"stop_reason":"tool_use"}"#,
+    );
+
+    fn llm(server: &Server) -> Llm {
+        let model = "claude-haiku-5-5".to_owned();
+        Llm::new(
+            reqwest::Client::new(),
+            server.url.clone(),
+            "key".to_owned(),
+            model,
+        )
+    }
+
+    #[tokio::test]
+    async fn he_reads_the_past_the_model_asks_for_and_answers_from_it() {
+        let server = serve(vec![ASKS, ANSWER]).await;
+
+        let reply = spoken(&llm(&server), "що було", Some(Told)).await.unwrap();
+
+        assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(body(&requests[0])["tools"][0]["name"], "read_chat");
+        let messages = &body(&requests[1])["messages"];
+        assert_eq!(messages[0]["content"], "що було");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["id"], "toolu_1");
+        assert_eq!(
+            messages[2],
+            json!({"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "2023-11-15 00:00 Влад: їду на море",
+            }]})
+        );
+    }
+
+    #[tokio::test]
+    async fn he_reads_the_past_twice_at_most() {
+        let server = serve(vec![ASKS, ASKS, ANSWER]).await;
+
+        let reply = spoken(&llm(&server), "що було", Some(Told)).await.unwrap();
+
+        assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
+        let requests = server.requests();
+        assert_eq!(body(&requests[1])["tool_choice"]["type"], "auto");
+        assert_eq!(body(&requests[2])["tool_choice"]["type"], "none");
+    }
+
+    #[tokio::test]
+    async fn without_a_past_to_read_the_model_is_given_no_tools() {
+        let server = serve(vec![ANSWER]).await;
+
+        spoken(&llm(&server), "що було", None::<Told>)
+            .await
+            .unwrap();
+
+        assert!(body(&server.requests()[0]).get("tools").is_none());
     }
 
     /// What the model was asked in its request number `index`.
