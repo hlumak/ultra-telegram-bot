@@ -89,6 +89,7 @@ updated daily. Nothing is installed system-wide.
 |---|---|---|
 | `BOT_TOKEN` | yes | Token from @BotFather |
 | `API_ID`, `API_HASH` | for tagging, `!хто`, `/q 3` | From [my.telegram.org](https://my.telegram.org); needed to list group members and to read messages by id |
+| `ADMIN_ID` | no | Your numeric Telegram id: the bot then serves only the groups and people you approve (see below). Without it the bot is open to everyone |
 | `DATA_DIR` | no | Where the database and sessions live (default `data`) |
 | `LIBS_DIR` | no | Where the download tools live (default `libs`) |
 | `MAX_DOWNLOADS` | no | How many downloads run at once (default: one per CPU core, at most 3) |

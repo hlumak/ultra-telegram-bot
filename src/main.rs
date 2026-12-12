@@ -139,6 +139,10 @@ async fn start(config: &Config) -> Result<App> {
 
     let rates = Rates::new(bot.http(), rates::COINBASE.to_owned());
 
+    if config.admin_id.is_none() {
+        warn!("ADMIN_ID is not set: the bot is open to everyone");
+    }
+
     Ok(App::new(
         bot,
         me.id,

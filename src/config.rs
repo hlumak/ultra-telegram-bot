@@ -21,6 +21,8 @@ pub struct Config {
     /// Whether posts blocked in the bot's region may be fetched through an
     /// outside service, which then sees the links.
     pub third_party_fallback: bool,
+    /// The owner's numeric Telegram id. `None` leaves the bot open to everyone.
+    pub admin_id: Option<u64>,
 }
 
 pub struct MtprotoConfig {
@@ -56,6 +58,11 @@ impl Config {
             None => None,
         };
 
+        let admin_id = get("ADMIN_ID")
+            .map(|id| id.trim().parse())
+            .transpose()
+            .context("ADMIN_ID must be a number: your numeric Telegram id, not a username")?;
+
         Ok(Self {
             bot_token,
             bot_api_url: get("BOT_API_URL").map(|url| url.trim().trim_end_matches('/').to_owned()),
@@ -66,6 +73,7 @@ impl Config {
             max_downloads,
             third_party_fallback: get("THIRD_PARTY_FALLBACK")
                 .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on")),
+            admin_id,
         })
     }
 }
@@ -101,6 +109,7 @@ mod tests {
         assert!(config.cookies_file.is_none());
         assert!(config.max_downloads.is_none());
         assert!(!config.third_party_fallback);
+        assert!(config.admin_id.is_none());
     }
 
     #[test]
@@ -140,6 +149,25 @@ mod tests {
         assert!(config(&[("BOT_TOKEN", "1:abc"), ("API_ID", "x"), ("API_HASH", "h")]).is_err());
         assert!(config(&[("BOT_TOKEN", "1:abc"), ("MAX_DOWNLOADS", "0")]).is_err());
         assert!(config(&[("BOT_TOKEN", "1:abc"), ("MAX_DOWNLOADS", "many")]).is_err());
+    }
+
+    #[test]
+    fn the_admin_is_optional() {
+        assert_eq!(config(&[("BOT_TOKEN", "1:a")]).unwrap().admin_id, None);
+    }
+
+    #[test]
+    fn the_admin_is_read_as_a_number() {
+        let config = config(&[("BOT_TOKEN", "1:a"), ("ADMIN_ID", " 42 ")]).unwrap();
+        assert_eq!(config.admin_id, Some(42));
+    }
+
+    #[test]
+    fn an_admin_that_is_not_a_number_is_refused() {
+        let error = config(&[("BOT_TOKEN", "1:a"), ("ADMIN_ID", "@v_hlumak")])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("ADMIN_ID"), "{error}");
     }
 
     #[test]
