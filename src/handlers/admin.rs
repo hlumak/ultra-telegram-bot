@@ -472,7 +472,8 @@ mod tests {
             "Прибрати групу «Group»? Бот вийде з неї."
         );
         let rows = &body(&requests[0])["reply_markup"]["inline_keyboard"];
-        assert_eq!(rows[0][0]["callback_data"], "adm:sure:-100:g:0");
+        assert_eq!(rows[0][0]["callback_data"], "adm:chat:-100:g:0");
+        assert_eq!(rows[1][0]["callback_data"], "adm:sure:-100:g:0");
         assert!(body(&requests[1])["text"].is_null());
         assert_eq!(
             standing(app.store.access(-100).await.unwrap()),
@@ -590,6 +591,30 @@ mod tests {
             assert_eq!(body(&requests[1])["text"], texts::STALE_REQUEST, "{data}");
             assert_eq!(app.store.access(-100).await.unwrap(), None, "{data}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_old_deny_button_in_the_menu_does_not_pull_the_bot_out_of_an_allowed_group() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:deny:-100:p:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        assert_eq!(
+            body(&requests[0])["text"],
+            "<b>⏳ Запити (0)</b>\n\nТут поки порожньо."
+        );
+        assert_eq!(method(&requests[1]), "answerCallbackQuery");
+        assert_eq!(body(&requests[1])["text"], texts::STALE_REQUEST);
+        assert_eq!(
+            standing(app.store.access(-100).await.unwrap()),
+            Some(Status::Allowed)
+        );
     }
 
     #[tokio::test]

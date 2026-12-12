@@ -171,7 +171,8 @@ pub async fn serves(app: &App, chat_id: i64, user_id: u64) -> Result<bool> {
 
 /// Carries out what the owner pressed. Returns the chat as it stood before
 /// the press, or `None` when the press changed nothing: it was not the
-/// owner's, or the chat is no longer on the list.
+/// owner's, the chat is no longer on the list, or it no longer waits for
+/// the decision the press gives.
 pub async fn decide(
     app: &App,
     query: &CallbackQuery,
@@ -184,6 +185,12 @@ pub async fn decide(
     let Some(access) = app.store.access(chat_id).await? else {
         return Ok(None);
     };
+    // Denying answers a request. A button of a request that was since
+    // answered otherwise must not undo that: least of all make the bot
+    // leave a group it was allowed into.
+    if action == Action::Deny && access.status != Status::Pending {
+        return Ok(None);
+    }
 
     match (action, access.is_group()) {
         (Action::Allow, group) => {
@@ -868,12 +875,43 @@ mod tests {
         let telegram = serve(vec![BAD_REQUEST, SENT, DONE]).await;
         let rates = serve(vec![]).await;
         let (app, _dir) = app_with_admin(&telegram, &rates).await;
-        allow(&app, -100, "Group").await;
+        app.store.request_access(-100, "Group").await.unwrap();
 
         app.handle_callback(press(ADMIN, "ask:deny:-100")).await;
 
         assert_eq!(telegram.requests().len(), 3);
         assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_old_deny_button_does_not_pull_the_bot_out_of_an_allowed_group() {
+        let telegram = serve(vec![DONE, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+
+        app.handle_callback(press(ADMIN, "ask:deny:-100")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "answerCallbackQuery");
+        assert_eq!(body(&requests[0])["text"], texts::STALE_REQUEST);
+        let access = app.store.access(-100).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Allowed);
+    }
+
+    #[tokio::test]
+    async fn an_old_deny_button_does_not_shut_out_an_allowed_person() {
+        let telegram = serve(vec![DONE, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, 5, "Ann").await;
+
+        app.handle_callback(press(ADMIN, "ask:deny:5")).await;
+
+        assert_eq!(telegram.requests().len(), 1);
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Allowed);
     }
 
     #[tokio::test]

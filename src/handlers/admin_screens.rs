@@ -311,11 +311,13 @@ pub fn confirm(access: &Access, origin: Origin) -> Screen {
     let chat_id = access.chat_id;
     let name = access::label(access);
     let text = texts::CONFIRM_REMOVAL.replace("{title}", &escape_html(&name));
-    let answers = vec![
-        button(texts::CONFIRM_YES, Tap::Sure { chat_id, origin }),
-        button(texts::CONFIRM_NO, Tap::Chat { chat_id, origin }),
+    // "No" comes first: it takes the place of the button that led here, so
+    // a second tap by mistake lands on it.
+    let rows = vec![
+        vec![button(texts::CONFIRM_NO, Tap::Chat { chat_id, origin })],
+        vec![button(texts::CONFIRM_YES, Tap::Sure { chat_id, origin })],
     ];
-    Screen::new(text, vec![answers])
+    Screen::new(text, rows)
 }
 
 /// What of the bot works.
@@ -827,10 +829,11 @@ mod tests {
         );
         assert_eq!(
             rows(&screen),
-            [vec![
-                button("Так, прибрати", "adm:sure:-100:g:2"),
-                button("Скасувати", "adm:chat:-100:g:2")
-            ]]
+            [
+                vec![button("Скасувати", "adm:chat:-100:g:2")],
+                vec![button("Так, прибрати", "adm:sure:-100:g:2")],
+            ],
+            "a second tap on where \"remove\" was must land on \"cancel\""
         );
     }
 
