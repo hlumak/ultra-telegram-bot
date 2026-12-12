@@ -398,7 +398,11 @@ struct Bubble<'a> {
     content: Placed<'a>,
     top: f32,
     width: f32,
-    height: f32,
+    /// What the name takes above a picture that has no bubble behind it,
+    /// down to where the picture starts.
+    name_room: f32,
+    /// The width and the height of what is filled behind the message.
+    backed: (f32, f32),
 }
 
 /// All the messages, placed one under another at a scale.
@@ -448,9 +452,24 @@ impl<'a> Layout<'a> {
             let (name_width, name_height) = name
                 .as_ref()
                 .map_or((0.0, 0.0), |name| (name.width, name.height));
-            let width = (name_width + after_name).max(content.width) + 2.0 * PAD_X * scale;
-            // Never lower than the photo beside it.
-            let height = (name_height + content.height + 2.0 * PAD_Y * scale).max(PHOTO * scale);
+            let (width, height, name_room, backed) = if content.bare {
+                // The name gets a bubble of its own, and the picture stands under it.
+                let (name_box, name_room) = if name.is_some() {
+                    let name_box = name_width + after_name + 2.0 * PAD_X * scale;
+                    (name_box, name_height + (2.0 * PAD_Y + BETWEEN) * scale)
+                } else {
+                    (0.0, 0.0)
+                };
+                let width = name_box.max(content.width);
+                let backed = (name_box, name_room - BETWEEN * scale);
+                (width, name_room + content.height, name_room, backed)
+            } else {
+                let width = (name_width + after_name).max(content.width) + 2.0 * PAD_X * scale;
+                // Never lower than the photo beside it.
+                let height =
+                    (name_height + content.height + 2.0 * PAD_Y * scale).max(PHOTO * scale);
+                (width, height, 0.0, (width, height))
+            };
             bubbles.push(Bubble {
                 author,
                 leads,
@@ -460,7 +479,8 @@ impl<'a> Layout<'a> {
                 content,
                 top,
                 width,
-                height,
+                name_room,
+                backed,
             });
             top += height + BETWEEN * scale;
         }
@@ -485,13 +505,17 @@ impl<'a> Layout<'a> {
             if bubble.leads {
                 draw_photo(pen, canvas, bubble.author, bubble.top, scale);
             }
-            if let Some(shape) = rounded(
-                left,
-                bubble.top,
-                bubble.width,
-                bubble.height,
-                CORNER * scale,
-            ) {
+            // A picture without a bubble leaves one to the name above it.
+            let (backed_width, backed_height) = bubble.backed;
+            if backed_width > 0.0
+                && let Some(shape) = rounded(
+                    left,
+                    bubble.top,
+                    backed_width,
+                    backed_height,
+                    CORNER * scale,
+                )
+            {
                 fill(canvas, &shape, &plain(BUBBLE));
             }
 
@@ -528,9 +552,14 @@ impl<'a> Layout<'a> {
                 }
                 top += name.height;
             }
-            bubble
-                .content
-                .draw(pen, canvas, left + PAD_X * scale, top, scale);
+            if bubble.content.bare {
+                let under = bubble.top + bubble.name_room;
+                bubble.content.draw(pen, canvas, left, under, scale);
+            } else {
+                bubble
+                    .content
+                    .draw(pen, canvas, left + PAD_X * scale, top, scale);
+            }
         }
     }
 }
@@ -803,6 +832,45 @@ mod tests {
             caption: caption.to_owned(),
         };
         with_content(quote(1, "Ann", ""), content)
+    }
+
+    /// A video message Ann sent, with `bytes` as its preview.
+    fn round(bytes: Arc<[u8]>) -> Quote {
+        let content = Content::Round {
+            image: Image {
+                bytes,
+                label: "📹 Відеоповідомлення".to_owned(),
+            },
+            badge: None,
+        };
+        with_content(quote(1, "Ann", ""), content)
+    }
+
+    /// A sticker Ann sent.
+    fn sticker(bytes: Arc<[u8]>) -> Quote {
+        let content = Content::Sticker {
+            image: Image {
+                bytes,
+                label: "😀 Стікер".to_owned(),
+            },
+        };
+        with_content(quote(1, "Ann", ""), content)
+    }
+
+    /// The pixel at a point given in the units the layout is designed in, of
+    /// a sticker that is `across` such units on its longer side.
+    fn pixel_of(sticker: &Sticker, across: f32, x: f32, y: f32) -> [u8; 4] {
+        let scale = 512.0 / across;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
+        pixels(sticker)[y * sticker.width as usize + x]
+    }
+
+    /// The first row of the sticker that holds a pixel of this `color`.
+    fn first_row_of(sticker: &Sticker, color: [u8; 4]) -> Option<usize> {
+        let pixels = pixels(sticker);
+        let found = pixels.iter().position(|pixel| *pixel == color)?;
+        Some(found / sticker.width as usize)
     }
 
     /// The last row of the sticker that holds a pixel of this `color`.
@@ -1224,6 +1292,97 @@ mod tests {
         assert_eq!(size(1_288_490_189), "1,2 ГБ");
     }
 
+    #[test]
+    fn a_video_message_is_a_circle_with_no_bubble_behind_it() {
+        // The name takes 35 units and a gap of 4 follows; the circle is 200
+        // across and starts 44 from the left, which makes the sticker 244 wide.
+        let shown = render(&[round(picture(240, 240, GREEN))]).unwrap();
+
+        assert_eq!(shown.width, 512);
+        assert_eq!(pixel_of(&shown, 244.0, 144.0, 139.0), GREEN, "the middle");
+        for (x, y) in [(46.0, 41.0), (242.0, 41.0), (46.0, 237.0), (242.0, 237.0)] {
+            assert_eq!(
+                pixel_of(&shown, 244.0, x, y)[3],
+                0,
+                "the corner at ({x}, {y})"
+            );
+        }
+        let (name, circle) = (
+            last_row_of(&shown, BUBBLE).unwrap(),
+            first_row_of(&shown, GREEN).unwrap(),
+        );
+        assert!(
+            name < circle,
+            "the bubble of the name ends at {name}, above {circle}"
+        );
+    }
+
+    #[test]
+    fn a_video_message_without_a_name_has_no_bubble_at_all() {
+        let mut nameless = round(picture(240, 240, GREEN));
+        nameless.author.name = String::new();
+        let shown = render(&[nameless]).unwrap();
+        assert_eq!(count(&shown, BUBBLE), 0);
+        assert!(count(&shown, GREEN) > 20_000);
+
+        // The second message of an author goes without the name.
+        let two = [
+            round(picture(240, 240, GREEN)),
+            round(picture(240, 240, GREEN)),
+        ];
+        let shown = render(&two).unwrap();
+        let (name, circle) = (
+            last_row_of(&shown, BUBBLE).unwrap(),
+            first_row_of(&shown, GREEN).unwrap(),
+        );
+        assert!(name < circle, "the only bubble is that of the name");
+    }
+
+    #[test]
+    fn a_sticker_is_painted_as_it_is() {
+        // Clear on the left and green on the right.
+        let colors: Vec<u8> = (0..512 * 512)
+            .flat_map(|at| if at % 512 < 256 { [0; 4] } else { GREEN })
+            .collect();
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(&colors, 512, 512, image_webp::ColorType::Rgba8)
+            .unwrap();
+
+        // The sticker is 180 across under the name: 224 units by 219.
+        let shown = render(&[sticker(Arc::from(webp))]).unwrap();
+
+        assert_eq!(pixel_of(&shown, 224.0, 44.0 + 45.0, 39.0 + 90.0)[3], 0);
+        assert_eq!(pixel_of(&shown, 224.0, 44.0 + 135.0, 39.0 + 90.0), GREEN);
+        let (name, drawing) = (
+            last_row_of(&shown, BUBBLE).unwrap(),
+            first_row_of(&shown, GREEN).unwrap(),
+        );
+        assert!(name < drawing, "no bubble behind the sticker");
+    }
+
+    #[test]
+    fn a_small_sticker_is_not_blown_up() {
+        let small = render(&[sticker(picture(40, 40, GREEN))]).unwrap();
+        let large = render(&[sticker(picture(200, 200, GREEN))]).unwrap();
+
+        assert!(count(&small, GREEN) > 1_000);
+        assert!(count(&small, GREEN) * 4 < count(&large, GREEN));
+    }
+
+    #[test]
+    fn a_video_message_or_a_sticker_that_cannot_be_read_gives_way_to_its_label() {
+        let junk = || Arc::from(&b"junk"[..]);
+        assert_eq!(
+            render(&[round(junk())]).unwrap(),
+            render(&[quote(1, "Ann", "📹 Відеоповідомлення")]).unwrap()
+        );
+        assert_eq!(
+            render(&[sticker(junk())]).unwrap(),
+            render(&[quote(1, "Ann", "😀 Стікер")]).unwrap()
+        );
+    }
+
     /// Writes a sticker with a message of every kind to the file named by
     /// `QUOTE_SAMPLE`, to look at: `QUOTE_SAMPLE=sample.webp cargo test sample -- --ignored`.
     #[test]
@@ -1247,6 +1406,18 @@ mod tests {
                 },
             ),
             other,
+            round(Arc::from(RED_PHOTO)),
+            with_content(
+                quote(1, "Ann", ""),
+                Content::Round {
+                    image: Image {
+                        bytes: Arc::from(RED_PHOTO),
+                        label: String::new(),
+                    },
+                    badge: Some("0:07".to_owned()),
+                },
+            ),
+            sticker(picture(300, 200, GREEN)),
         ];
         std::fs::write(path, render(&quotes).unwrap().webp).unwrap();
     }

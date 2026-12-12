@@ -3,7 +3,7 @@
 
 use cosmic_text::{Color, Weight};
 use tiny_skia::{
-    ColorU8, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap, SpreadMode,
+    ColorU8, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap, Rect, SpreadMode,
     Transform,
 };
 use zune_jpeg::JpegDecoder;
@@ -31,6 +31,10 @@ const BADGE_INSET: f32 = 6.0;
 const BADGE: Color = Color::rgba(0x00, 0x00, 0x00, 0x99);
 /// The play button in the middle of a video, from its middle to its edge.
 const PLAY: f32 = 22.0;
+/// A video message is a circle this far across.
+const ROUND: f32 = 200.0;
+/// A sticker is drawn in a square of this side, and never larger than it is.
+const STICKER: f32 = 180.0;
 /// A picture wider or higher than this is not worth the memory it takes.
 const LARGEST_PICTURE: u32 = 2560;
 
@@ -40,6 +44,8 @@ pub(super) struct Placed<'a> {
     kind: Kind<'a>,
     pub(super) width: f32,
     pub(super) height: f32,
+    /// Drawn as it is, with no bubble behind it and no padding around it.
+    pub(super) bare: bool,
 }
 
 enum Kind<'a> {
@@ -53,6 +59,11 @@ enum Kind<'a> {
         badge: Option<Block>,
         caption: Option<Block>,
     },
+    Round {
+        pixels: &'a Pixmap,
+        badge: Option<Block>,
+    },
+    Sticker(&'a Pixmap),
 }
 
 impl<'a> Placed<'a> {
@@ -84,7 +95,29 @@ impl<'a> Placed<'a> {
                 };
                 Self::text(pen, words, scale)
             }
-            (Content::Round { image, .. } | Content::Sticker { image }, _) => {
+            (Content::Round { badge, .. }, Some(pixels)) => {
+                let side = ROUND * scale;
+                Self {
+                    kind: Kind::Round {
+                        pixels,
+                        badge: badge.as_deref().map(|badge| small(pen, badge, scale)),
+                    },
+                    width: side,
+                    height: side,
+                    bare: true,
+                }
+            }
+            (Content::Sticker { .. }, Some(pixels)) => {
+                let (own_width, own_height) = extent(pixels);
+                let fitted = (STICKER / own_width.max(own_height)).min(1.0) * scale;
+                Self {
+                    kind: Kind::Sticker(pixels),
+                    width: own_width * fitted,
+                    height: own_height * fitted,
+                    bare: true,
+                }
+            }
+            (Content::Round { image, .. } | Content::Sticker { image }, None) => {
                 Self::text(pen, &image.label, scale)
             }
             (Content::Voice { duration, .. }, _) => Self::text(pen, duration, scale),
@@ -99,6 +132,7 @@ impl<'a> Placed<'a> {
             width: block.width,
             height: block.height,
             kind: Kind::Text(block),
+            bare: false,
         }
     }
 
@@ -126,6 +160,7 @@ impl<'a> Placed<'a> {
         Self {
             width: width.max(caption_width),
             height: height + caption_height,
+            bare: false,
             kind: Kind::Picture {
                 pixels,
                 width,
@@ -146,8 +181,36 @@ impl<'a> Placed<'a> {
         top: f32,
         scale: f32,
     ) {
+        let (whole_width, whole_height) = (self.width, self.height);
         match &mut self.kind {
             Kind::Text(block) => pen.write(canvas, block, left, top, WHITE),
+            Kind::Round { pixels, badge } => {
+                let radius = whole_width / 2.0;
+                if let Some(circle) = PathBuilder::from_circle(left + radius, top + radius, radius)
+                {
+                    cover(
+                        canvas,
+                        pixels,
+                        &circle,
+                        left,
+                        top,
+                        whole_width,
+                        whole_height,
+                    );
+                }
+                if let Some(badge) = badge {
+                    let inset = BADGE_INSET * scale;
+                    let above = top + whole_height - inset - TAG_HEIGHT * scale;
+                    draw_badge(pen, canvas, badge, left + inset, above, scale);
+                }
+            }
+            Kind::Sticker(pixels) => {
+                let frame = Rect::from_xywh(left, top, whole_width, whole_height)
+                    .map(PathBuilder::from_rect);
+                if let Some(frame) = frame {
+                    cover(canvas, pixels, &frame, left, top, whole_width, whole_height);
+                }
+            }
             Kind::Picture {
                 pixels,
                 width,
