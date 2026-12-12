@@ -8,8 +8,10 @@ use frankenstein::{AsyncTelegramApi, ParseMode};
 use tracing::info;
 
 use crate::app::App;
-use crate::handlers::access;
-use crate::handlers::admin_screens::{self as screens, Screen, Tap};
+use crate::handlers::access::{self, Action};
+use crate::handlers::admin_screens::{self as screens, Holdings, Origin, Screen, Section, Tap};
+use crate::store::{Access, Status};
+use crate::texts;
 
 /// `/admin`: sends the menu. The caller has checked that it is the owner
 /// who asks, in their private chat.
@@ -32,16 +34,74 @@ pub async fn tap(app: &App, query: &CallbackQuery, tap: Tap) -> Result<()> {
         return access::acknowledge(app, query, None).await;
     }
 
-    let list = app.store.access_list().await?;
-    let screen = match tap {
-        Tap::Home => screens::home(&list),
-        Tap::List(origin) => screens::list(&list, origin),
-        Tap::Chat { .. } | Tap::Act { .. } | Tap::Sure { .. } | Tap::Status | Tap::Noop => {
-            return access::acknowledge(app, query, None).await;
+    let (screen, said) = match tap {
+        Tap::Home => (screens::home(&app.store.access_list().await?), None),
+        Tap::List(origin) => (list(app, origin).await?, None),
+        Tap::Chat { chat_id, origin } => match app.store.access(chat_id).await? {
+            Some(access) => (chat(app, &access, origin).await?, None),
+            None => (list(app, origin).await?, Some(texts::STALE_REQUEST)),
+        },
+        Tap::Act {
+            action,
+            chat_id,
+            origin,
+        } => {
+            let access = app.store.access(chat_id).await?;
+            let allowed_group = (access.as_ref())
+                .filter(|access| access.is_group() && access.status == Status::Allowed);
+            match allowed_group {
+                // One mistaken tap must not pull the bot out of a group.
+                Some(group) if action == Action::Remove => (screens::confirm(group, origin), None),
+                _ => act(app, query, action, chat_id, origin).await?,
+            }
         }
+        Tap::Sure { chat_id, origin } => act(app, query, Action::Remove, chat_id, origin).await?,
+        Tap::Status | Tap::Noop => return access::acknowledge(app, query, None).await,
     };
     show(app, query, screen).await;
-    access::acknowledge(app, query, None).await
+    access::acknowledge(app, query, said).await
+}
+
+/// Carries out `action` and tells what to show next and what to say:
+/// the chat again once it is allowed, the list it was in otherwise.
+async fn act(
+    app: &App,
+    query: &CallbackQuery,
+    action: Action,
+    chat_id: i64,
+    origin: Origin,
+) -> Result<(Screen, Option<&'static str>)> {
+    if access::decide(app, query, action, chat_id).await?.is_none() {
+        return Ok((list(app, origin).await?, Some(texts::STALE_REQUEST)));
+    }
+    if action == Action::Allow
+        && let Some(access) = app.store.access(chat_id).await?
+    {
+        // It has moved to another section: "back" leads there.
+        let origin = Origin {
+            section: Section::of(&access),
+            page: 0,
+        };
+        return Ok((chat(app, &access, origin).await?, None));
+    }
+    Ok((list(app, origin).await?, Some(texts::REMOVED)))
+}
+
+async fn list(app: &App, origin: Origin) -> Result<Screen> {
+    Ok(screens::list(&app.store.access_list().await?, origin))
+}
+
+/// The page of a chat, with what the bot keeps for it if it is a group.
+async fn chat(app: &App, access: &Access, origin: Origin) -> Result<Screen> {
+    let holdings = if access.is_group() {
+        Some(Holdings {
+            has_tag_message: app.store.tag_message(access.chat_id).await?.is_some(),
+            pack: (app.store.pack(access.chat_id).await?).map(|pack| pack.name),
+        })
+    } else {
+        None
+    };
+    Ok(screens::chat(access, holdings.as_ref(), origin))
 }
 
 /// Puts `screen` in place of the message the tapped button is under.
@@ -253,5 +313,273 @@ mod tests {
         let requests = telegram.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(method(&requests[1]), "answerCallbackQuery");
+    }
+
+    const BAD_REQUEST: (u16, &str) = (
+        400,
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+    );
+
+    fn standing(app_status: Option<crate::store::Access>) -> Option<Status> {
+        app_status.map(|access| access.status)
+    }
+
+    #[tokio::test]
+    async fn a_tap_on_a_chat_shows_its_page() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+        let pack = crate::store::Pack {
+            name: "pack".to_owned(),
+            owner_id: 5,
+        };
+        app.store.set_pack(-100, &pack).await.unwrap();
+
+        app.handle_callback(press(ADMIN, "adm:chat:-100:g:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        let text = body(&requests[0])["text"].as_str().unwrap().to_owned();
+        assert!(
+            text.starts_with("👥 <b>Group</b>\nID: <code>-100</code>\n"),
+            "{text}"
+        );
+        assert!(text.contains("Повідомлення для тегування: немає"), "{text}");
+        assert!(text.contains("https://t.me/addstickers/pack"), "{text}");
+        let rows = &body(&requests[0])["reply_markup"]["inline_keyboard"];
+        assert_eq!(rows[0][0]["callback_data"], "adm:remove:-100:g:0");
+        assert!(body(&requests[1])["text"].is_null());
+    }
+
+    #[tokio::test]
+    async fn allowing_from_the_page_shows_the_chat_allowed() {
+        let telegram = serve(vec![SENT, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, 5, "Ann", Status::Pending).await;
+
+        app.handle_callback(press(ADMIN, "adm:allow:5:p:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "sendMessage");
+        assert_eq!(body(&requests[0])["chat_id"], 5);
+        assert_eq!(body(&requests[0])["text"], texts::ACCESS_GRANTED);
+        assert_eq!(method(&requests[1]), "editMessageText");
+        let text = body(&requests[1])["text"].as_str().unwrap().to_owned();
+        assert!(text.contains("✅ Дозволено з "), "{text}");
+        let rows = &body(&requests[1])["reply_markup"]["inline_keyboard"];
+        assert_eq!(rows[0][0]["callback_data"], "adm:remove:5:u:0");
+        assert_eq!(rows[1][0]["callback_data"], "adm:list:u:0");
+        assert!(body(&requests[2])["text"].is_null());
+        assert_eq!(
+            standing(app.store.access(5).await.unwrap()),
+            Some(Status::Allowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn denying_a_waiting_group_leaves_it_and_returns_to_the_list() {
+        let telegram = serve(vec![DONE, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Pending).await;
+        put(&app, 5, "Ann", Status::Pending).await;
+
+        app.handle_callback(press(ADMIN, "adm:deny:-100:p:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "leaveChat");
+        assert_eq!(body(&requests[0])["chat_id"], -100);
+        assert_eq!(method(&requests[1]), "editMessageText");
+        assert_eq!(body(&requests[1])["text"], "<b>⏳ Запити (1)</b>");
+        assert_eq!(method(&requests[2]), "answerCallbackQuery");
+        assert_eq!(body(&requests[2])["text"], texts::REMOVED);
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn denying_a_waiting_person_moves_them_to_the_denied() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, 5, "Ann", Status::Pending).await;
+
+        app.handle_callback(press(ADMIN, "adm:deny:5:p:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            body(&requests[0])["text"],
+            "<b>⏳ Запити (0)</b>\n\nТут поки порожньо."
+        );
+        assert_eq!(
+            standing(app.store.access(5).await.unwrap()),
+            Some(Status::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_an_allowed_group_asks_first() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:remove:-100:g:0"))
+            .await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        assert_eq!(
+            body(&requests[0])["text"],
+            "Прибрати групу «Group»? Бот вийде з неї."
+        );
+        let rows = &body(&requests[0])["reply_markup"]["inline_keyboard"];
+        assert_eq!(rows[0][0]["callback_data"], "adm:sure:-100:g:0");
+        assert!(body(&requests[1])["text"].is_null());
+        assert_eq!(
+            standing(app.store.access(-100).await.unwrap()),
+            Some(Status::Allowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn confirming_removes_the_group_and_leaves_it() {
+        let telegram = serve(vec![DONE, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:sure:-100:g:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "leaveChat");
+        assert_eq!(body(&requests[0])["chat_id"], -100);
+        assert_eq!(
+            body(&requests[1])["text"],
+            "<b>👥 Групи (0)</b>\n\nТут поки порожньо."
+        );
+        assert_eq!(body(&requests[2])["text"], texts::REMOVED);
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_cannot_be_left_is_removed_all_the_same() {
+        let telegram = serve(vec![BAD_REQUEST, SENT, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:sure:-100:g:0")).await;
+
+        assert_eq!(telegram.requests().len(), 3);
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cancelling_goes_back_to_the_chat() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:chat:-100:g:0")).await;
+
+        let text = body(&telegram.requests()[0])["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.starts_with("👥 <b>Group</b>"), "{text}");
+        assert_eq!(
+            standing(app.store.access(-100).await.unwrap()),
+            Some(Status::Allowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_person_needs_no_confirmation() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, 5, "Ann", Status::Allowed).await;
+
+        app.handle_callback(press(ADMIN, "adm:remove:5:u:0")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            body(&requests[0])["text"],
+            "<b>👤 Люди (0)</b>\n\nТут поки порожньо."
+        );
+        assert_eq!(body(&requests[1])["text"], texts::REMOVED);
+        assert_eq!(app.store.access(5).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_group_is_removed_without_confirmation() {
+        let telegram = serve(vec![DONE, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        put(&app, -100, "Group", Status::Pending).await;
+
+        app.handle_callback(press(ADMIN, "adm:remove:-100:p:0"))
+            .await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "leaveChat");
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_left_the_list_is_reported_stale() {
+        for data in [
+            "adm:chat:-100:g:0",
+            "adm:allow:-100:g:0",
+            "adm:sure:-100:g:0",
+        ] {
+            let telegram = serve(vec![SENT, DONE, DONE]).await;
+            let rates = serve(vec![]).await;
+            let (app, _dir) = app_with_admin(&telegram, &rates).await;
+            put(&app, -200, "Other", Status::Allowed).await;
+
+            app.handle_callback(press(ADMIN, data)).await;
+
+            let requests = telegram.requests();
+            assert_eq!(requests.len(), 2, "{data}");
+            assert_eq!(method(&requests[0]), "editMessageText", "{data}");
+            assert_eq!(body(&requests[0])["text"], "<b>👥 Групи (1)</b>", "{data}");
+            assert_eq!(body(&requests[1])["text"], texts::STALE_REQUEST, "{data}");
+            assert_eq!(app.store.access(-100).await.unwrap(), None, "{data}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_else_acts_through_the_menu() {
+        for data in [
+            "adm:sure:-100:g:0",
+            "adm:deny:-100:g:0",
+            "adm:chat:-100:g:0",
+        ] {
+            let telegram = serve(vec![DONE, DONE]).await;
+            let rates = serve(vec![]).await;
+            let (app, _dir) = app_with_admin(&telegram, &rates).await;
+            put(&app, -100, "Group", Status::Allowed).await;
+
+            app.handle_callback(press(5, data)).await;
+
+            let requests = telegram.requests();
+            assert_eq!(requests.len(), 1, "{data}");
+            assert_eq!(method(&requests[0]), "answerCallbackQuery", "{data}");
+            assert!(body(&requests[0])["text"].is_null(), "{data}");
+            let access = app.store.access(-100).await.unwrap();
+            assert_eq!(standing(access), Some(Status::Allowed), "{data}");
+        }
     }
 }

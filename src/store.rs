@@ -76,6 +76,8 @@ pub struct Access {
     /// The name of the group or of the person; empty when not known yet.
     pub title: String,
     pub status: Status,
+    /// When it came to stand so, in seconds since 1970.
+    pub since: i64,
 }
 
 impl Access {
@@ -246,7 +248,7 @@ impl Store {
         let mut rows = self
             .connection
             .query(
-                "SELECT chat_id, title, status FROM access WHERE chat_id = ?1",
+                "SELECT chat_id, title, status, updated_at FROM access WHERE chat_id = ?1",
                 params![chat_id],
             )
             .await?;
@@ -316,7 +318,7 @@ impl Store {
         let mut rows = self
             .connection
             .query(
-                "SELECT chat_id, title, status FROM access
+                "SELECT chat_id, title, status, updated_at FROM access
                  ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'allowed' THEN 1 ELSE 2 END,
                           chat_id > 0, title, chat_id",
                 (),
@@ -337,6 +339,7 @@ fn read_access(row: &Row) -> Result<Access> {
         chat_id: row.get(0)?,
         title: row.get(1)?,
         status: Status::parse(&status)?,
+        since: row.get(3)?,
     })
 }
 
@@ -447,6 +450,32 @@ mod tests {
         assert!(!store.forget_access(-100).await.unwrap());
 
         assert_eq!(store.access_list().await.unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_remembers_since_when_it_stands_as_it_does() {
+        let store = Store::open(":memory:").await.unwrap();
+        let now = || {
+            let since_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            i64::try_from(since_epoch.as_secs()).unwrap()
+        };
+        store.request_access(-100, "Group").await.unwrap();
+        // As if the group had asked an hour ago.
+        store
+            .connection
+            .execute("UPDATE access SET updated_at = updated_at - 3600", ())
+            .await
+            .unwrap();
+        let asked = store.access(-100).await.unwrap().unwrap().since;
+        assert!((now() - 3605..=now() - 3595).contains(&asked), "{asked}");
+
+        store.set_access(-100, Status::Allowed).await.unwrap();
+
+        let allowed = store.access(-100).await.unwrap().unwrap().since;
+        assert!((now() - 5..=now() + 5).contains(&allowed), "{allowed}");
+        assert_eq!(store.access_list().await.unwrap()[0].since, allowed);
     }
 
     #[tokio::test]

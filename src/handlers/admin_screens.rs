@@ -5,6 +5,7 @@
 use frankenstein::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::handlers::access::{self, Action};
+use crate::mentions::escape_html;
 use crate::store::{Access, Status};
 use crate::texts;
 
@@ -241,6 +242,107 @@ pub fn list(list: &[Access], origin: Origin) -> Screen {
     Screen::new(text, rows)
 }
 
+/// What the bot keeps for a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holdings {
+    pub has_tag_message: bool,
+    /// The name of the group's sticker pack, as in its address.
+    pub pack: Option<String>,
+}
+
+/// The page of one chat: what is known about it and what can be done with
+/// it. `holdings` is what the bot keeps for a group; a person has none.
+pub fn chat(access: &Access, holdings: Option<&Holdings>, origin: Origin) -> Screen {
+    let chat_id = access.chat_id;
+    let name = escape_html(&access::label(access)).into_owned();
+    let heading = if access.is_group() {
+        format!("👥 <b>{name}</b>")
+    } else {
+        format!("👤 <b><a href=\"tg://user?id={chat_id}\">{name}</a></b>")
+    };
+    let stands = match access.status {
+        Status::Pending => texts::STANDS_PENDING,
+        Status::Allowed => texts::STANDS_ALLOWED,
+        Status::Denied => texts::STANDS_DENIED,
+    };
+    let mut lines = vec![
+        heading,
+        texts::CHAT_ID.replace("{id}", &chat_id.to_string()),
+        stands.replace("{date}", &date(access.since)),
+    ];
+    if let Some(holdings) = holdings {
+        let tag_message = if holdings.has_tag_message {
+            texts::HAS_TAG_MESSAGE
+        } else {
+            texts::NO_TAG_MESSAGE
+        };
+        lines.push(tag_message.to_owned());
+        lines.push(match &holdings.pack {
+            Some(name) => texts::HAS_PACK.replace("{link}", &pack_link(name)),
+            None => texts::NO_PACK.to_owned(),
+        });
+    }
+
+    let act = |text: &str, action| {
+        let tap = Tap::Act {
+            action,
+            chat_id,
+            origin,
+        };
+        button(text, tap)
+    };
+    let group = access.is_group();
+    let allow = || act(texts::ALLOW_BUTTON, Action::Allow);
+    let actions = match access.status {
+        Status::Pending if group => vec![allow(), act(texts::DENY_AND_LEAVE_BUTTON, Action::Deny)],
+        Status::Pending => vec![allow(), act(texts::DENY_BUTTON, Action::Deny)],
+        Status::Allowed if group => vec![act(texts::REMOVE_AND_LEAVE_BUTTON, Action::Remove)],
+        Status::Allowed => vec![act(texts::REMOVE_BUTTON_PERSON, Action::Remove)],
+        Status::Denied => vec![allow(), act(texts::REMOVE_BUTTON_PERSON, Action::Remove)],
+    };
+    let back = vec![button(texts::BACK, Tap::List(origin))];
+    Screen::new(lines.join("\n"), vec![actions, back])
+}
+
+/// Asks whether to remove an allowed group, which makes the bot leave it.
+pub fn confirm(access: &Access, origin: Origin) -> Screen {
+    let chat_id = access.chat_id;
+    let name = access::label(access);
+    let text = texts::CONFIRM_REMOVAL.replace("{title}", &escape_html(&name));
+    let answers = vec![
+        button(texts::CONFIRM_YES, Tap::Sure { chat_id, origin }),
+        button(texts::CONFIRM_NO, Tap::Chat { chat_id, origin }),
+    ];
+    Screen::new(text, vec![answers])
+}
+
+/// The address of a sticker pack.
+fn pack_link(name: &str) -> String {
+    format!("https://t.me/addstickers/{name}")
+}
+
+/// The day of `unix`, seconds since 1970, as `12.12.2026`: in UTC, which is
+/// near enough for "since when".
+pub fn date(unix: i64) -> String {
+    // The days are counted from 1 March of the year 0, in 400-year eras:
+    // that puts the leap day at the end of a year, where it disturbs nothing.
+    let days = unix.div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{day:02}.{month:02}.{year}")
+}
+
 fn button(text: impl Into<String>, tap: Tap) -> InlineKeyboardButton {
     InlineKeyboardButton::builder()
         .text(text)
@@ -261,7 +363,7 @@ fn name_of(access: &Access) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, Screen, Section, Tap, home, list};
+    use super::{Holdings, Origin, Screen, Section, Tap, chat, confirm, date, home, list};
     use crate::handlers::access::Action;
     use crate::store::{Access, Status};
     use crate::texts;
@@ -271,8 +373,17 @@ mod tests {
             chat_id,
             title: title.to_owned(),
             status,
+            since: DECEMBER_12,
         }
     }
+
+    /// The first second of 12 December 2026, UTC.
+    const DECEMBER_12: i64 = 1_797_033_600;
+
+    const NOTHING_HELD: Holdings = Holdings {
+        has_tag_message: false,
+        pack: None,
+    };
 
     /// `count` allowed groups, "Group 01" with the id -1 and so on.
     fn groups(count: i64) -> Vec<Access> {
@@ -509,5 +620,179 @@ mod tests {
 
         assert_eq!(rows[0][0].0, "-100");
         assert_eq!(rows[1][0].0, format!("{}…", "я".repeat(39)));
+    }
+
+    #[test]
+    fn dates_are_written_day_first() {
+        assert_eq!(date(0), "01.01.1970");
+        assert_eq!(date(DECEMBER_12), "12.12.2026");
+        assert_eq!(date(DECEMBER_12 - 1), "11.12.2026");
+        assert_eq!(
+            date(1_709_251_199),
+            "29.02.2024",
+            "a leap day's last second"
+        );
+        assert_eq!(date(951_782_400), "29.02.2000");
+        assert_eq!(date(4_102_444_800), "01.01.2100");
+    }
+
+    #[test]
+    fn a_waiting_group_can_be_allowed_or_denied() {
+        let group = access(-100, "Group", Status::Pending);
+
+        let screen = chat(&group, Some(&NOTHING_HELD), at(Section::Pending, 0));
+
+        assert_eq!(
+            screen.text,
+            "👥 <b>Group</b>\n\
+             ID: <code>-100</code>\n\
+             ⏳ Чекає на рішення з 12.12.2026\n\
+             Повідомлення для тегування: немає\n\
+             Стікерпак: немає"
+        );
+        assert_eq!(
+            rows(&screen),
+            [
+                vec![
+                    button("✅ Дозволити", "adm:allow:-100:p:0"),
+                    button("🚫 Відхилити й вийти", "adm:deny:-100:p:0")
+                ],
+                vec![button("⬅ Назад", "adm:list:p:0")],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_waiting_person_is_denied_without_leaving_anything() {
+        let person = access(5, "Ann", Status::Pending);
+
+        let rows = rows(&chat(&person, None, at(Section::Pending, 0)));
+
+        assert_eq!(rows[0][1], button("🚫 Відхилити", "adm:deny:5:p:0"));
+    }
+
+    #[test]
+    fn an_allowed_group_can_only_be_removed() {
+        let group = access(-100, "Group", Status::Allowed);
+
+        let screen = chat(&group, Some(&NOTHING_HELD), at(Section::Groups, 0));
+
+        assert!(screen.text.contains("\n✅ Дозволено з 12.12.2026\n"));
+        assert_eq!(
+            rows(&screen),
+            [
+                vec![button("🗑 Прибрати й вийти", "adm:remove:-100:g:0")],
+                vec![button("⬅ Назад", "adm:list:g:0")],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_denied_person_can_be_allowed_or_removed() {
+        let person = access(5, "Ann", Status::Denied);
+
+        let screen = chat(&person, None, at(Section::Denied, 0));
+
+        assert!(screen.text.ends_with("\n🚫 Відхилено з 12.12.2026"));
+        assert_eq!(
+            rows(&screen),
+            [
+                vec![
+                    button("✅ Дозволити", "adm:allow:5:d:0"),
+                    button("🗑 Прибрати зі списку", "adm:remove:5:d:0")
+                ],
+                vec![button("⬅ Назад", "adm:list:d:0")],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_with_a_tag_message_and_a_pack_shows_both() {
+        let group = access(-100, "Group", Status::Allowed);
+        let held = Holdings {
+            has_tag_message: true,
+            pack: Some("quotes_100_by_multi_bot".to_owned()),
+        };
+
+        let screen = chat(&group, Some(&held), at(Section::Groups, 0));
+
+        assert!(screen.text.ends_with(
+            "\nПовідомлення для тегування: є\n\
+             Стікерпак: <a href=\"https://t.me/addstickers/quotes_100_by_multi_bot\">відкрити</a>"
+        ));
+    }
+
+    #[test]
+    fn a_person_has_no_group_lines_and_is_linked() {
+        let person = access(5, "Ann <Lee>", Status::Allowed);
+
+        let screen = chat(&person, None, at(Section::People, 0));
+
+        assert_eq!(
+            screen.text,
+            "👤 <b><a href=\"tg://user?id=5\">Ann &lt;Lee&gt;</a></b>\n\
+             ID: <code>5</code>\n\
+             ✅ Дозволено з 12.12.2026"
+        );
+        assert_eq!(
+            rows(&screen)[0],
+            [button("🗑 Прибрати зі списку", "adm:remove:5:u:0")]
+        );
+    }
+
+    #[test]
+    fn names_are_escaped_and_not_cut_in_the_page_of_a_chat() {
+        let name = format!("<b>{}</b>", "я".repeat(60));
+        let group = access(-100, &name, Status::Allowed);
+
+        let screen = chat(&group, Some(&NOTHING_HELD), at(Section::Groups, 0));
+
+        let shown = format!("👥 <b>&lt;b&gt;{}&lt;/b&gt;</b>\n", "я".repeat(60));
+        assert!(screen.text.starts_with(&shown), "{}", screen.text);
+    }
+
+    #[test]
+    fn a_group_without_a_known_name_goes_by_its_id() {
+        let group = access(-100, "", Status::Allowed);
+
+        let screen = chat(&group, Some(&NOTHING_HELD), at(Section::Groups, 0));
+
+        assert!(
+            screen.text.starts_with("👥 <b>-100</b>\n"),
+            "{}",
+            screen.text
+        );
+    }
+
+    #[test]
+    fn back_returns_to_the_page_it_came_from() {
+        let group = access(-100, "Group", Status::Allowed);
+
+        let rows = rows(&chat(&group, Some(&NOTHING_HELD), at(Section::Groups, 2)));
+
+        assert_eq!(
+            rows[0],
+            [button("🗑 Прибрати й вийти", "adm:remove:-100:g:2")]
+        );
+        assert_eq!(rows[1], [button("⬅ Назад", "adm:list:g:2")]);
+    }
+
+    #[test]
+    fn the_confirmation_offers_yes_and_cancel() {
+        let group = access(-100, "Group <1>", Status::Allowed);
+
+        let screen = confirm(&group, at(Section::Groups, 2));
+
+        assert_eq!(
+            screen.text,
+            "Прибрати групу «Group &lt;1&gt;»? Бот вийде з неї."
+        );
+        assert_eq!(
+            rows(&screen),
+            [vec![
+                button("Так, прибрати", "adm:sure:-100:g:2"),
+                button("Скасувати", "adm:chat:-100:g:2")
+            ]]
+        );
     }
 }

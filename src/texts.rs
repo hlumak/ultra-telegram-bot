@@ -112,3 +112,25 @@ pub const MENU_DENIED: &str = "🚫 Відхилені";
 pub const MENU_STATUS: &str = "ℹ️ Стан бота";
 pub const BACK_TO_MENU: &str = "⬅ Меню";
 pub const SECTION_EMPTY: &str = "Тут поки порожньо.";
+pub const REMOVED: &str = "Прибрано.";
+
+/// HTML; `{id}` is the id of the chat.
+pub const CHAT_ID: &str = "ID: <code>{id}</code>";
+/// `{date}` is the day the chat came to stand so.
+pub const STANDS_PENDING: &str = "⏳ Чекає на рішення з {date}";
+/// `{date}` is the day the chat came to stand so.
+pub const STANDS_ALLOWED: &str = "✅ Дозволено з {date}";
+/// `{date}` is the day the chat came to stand so.
+pub const STANDS_DENIED: &str = "🚫 Відхилено з {date}";
+pub const HAS_TAG_MESSAGE: &str = "Повідомлення для тегування: є";
+pub const NO_TAG_MESSAGE: &str = "Повідомлення для тегування: немає";
+/// HTML; `{link}` is the address of the pack.
+pub const HAS_PACK: &str = "Стікерпак: <a href=\"{link}\">відкрити</a>";
+pub const NO_PACK: &str = "Стікерпак: немає";
+pub const REMOVE_BUTTON_PERSON: &str = "🗑 Прибрати зі списку";
+pub const REMOVE_AND_LEAVE_BUTTON: &str = "🗑 Прибрати й вийти";
+pub const BACK: &str = "⬅ Назад";
+/// HTML; `{title}` is the name of the group.
+pub const CONFIRM_REMOVAL: &str = "Прибрати групу «{title}»? Бот вийде з неї.";
+pub const CONFIRM_YES: &str = "Так, прибрати";
+pub const CONFIRM_NO: &str = "Скасувати";

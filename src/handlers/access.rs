@@ -278,6 +278,7 @@ async fn ask_owner(app: &App, admin_id: u64, message: &Message, title: &str) {
         chat_id: message.chat.id,
         title: title.to_owned(),
         status: Status::Pending,
+        since: 0,
     };
     let mut text = if access.is_group() {
         texts::GROUP_ASKS.replace("{title}", &escape_html(title))
