@@ -1,10 +1,11 @@
-//! What a message holds, placed and drawn inside its bubble: words, or a
-//! picture with what is written over and under it.
+//! What a message holds, placed and drawn inside its bubble: words, a
+//! picture with what is written over and under it, a voice message, a card
+//! with an icon, a poll.
 
 use cosmic_text::{Color, Weight};
 use tiny_skia::{
     ColorU8, FilterQuality, IntSize, Paint, Path, PathBuilder, Pattern, Pixmap, Rect, SpreadMode,
-    Transform,
+    Stroke, Transform,
 };
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -12,8 +13,8 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 use super::{
-    Block, Content, Image, LINE_WIDTH, LONGEST_TEXT, Pen, TAG_HEIGHT, TAG_PAD_X, TAG_SIZE,
-    TEXT_SIZE, WHITE, fill, plain, rounded, shortened,
+    Block, Content, Icon, Image, LINE_WIDTH, LONGEST_TEXT, NAME_SIZE, Pen, TAG_HEIGHT, TAG_PAD_X,
+    TAG_SIZE, TEXT_SIZE, WHITE, fill, plain, rounded, shortened,
 };
 
 /// A picture is drawn no wider than a line of text and no narrower than this.
@@ -35,6 +36,33 @@ const PLAY: f32 = 22.0;
 const ROUND: f32 = 200.0;
 /// A sticker is drawn in a square of this side, and never larger than it is.
 const STICKER: f32 = 180.0;
+/// What is said in passing: a duration, the size of a file.
+const MUTED: Color = Color::rgb(0x9A, 0xA4, 0xB5);
+/// The play button of a voice message, across.
+const VOICE_BUTTON: f32 = 32.0;
+/// A voice message is drawn as this many bars, each this wide, this far
+/// apart, and between this low and this high.
+const BARS: usize = 32;
+const BAR: f32 = 3.0;
+const BAR_GAP: f32 = 2.0;
+const BAR_LOWEST: f32 = 3.0;
+const BAR_HIGHEST: f32 = 24.0;
+/// The loudest a bar of a voice message is, as Telegram counts.
+const LOUDEST: u8 = 31;
+/// Between the parts of a voice message, and between an icon and its lines.
+const PART_GAP: f32 = 8.0;
+/// The circle an icon is drawn in, across, and the square the icon keeps to.
+const ICON: f32 = 36.0;
+const ICON_BOX: f32 = 18.0;
+const LONGEST_LINE: usize = 40;
+const LONGEST_QUESTION: usize = 200;
+const LONGEST_OPTION: usize = 80;
+const MOST_OPTIONS: usize = 10;
+/// The ring before an option of a poll, across, and how thick it is drawn.
+const RING: f32 = 12.0;
+const RING_LINE: f32 = 1.5;
+/// Between the question and the options of a poll, and between the options.
+const OPTION_GAP: f32 = 6.0;
 /// A picture wider or higher than this is not worth the memory it takes.
 const LARGEST_PICTURE: u32 = 2560;
 
@@ -64,15 +92,42 @@ enum Kind<'a> {
         badge: Option<Block>,
     },
     Sticker(&'a Pixmap),
+    Voice(Voice),
+    Card(Card),
+    Poll(Poll),
+}
+
+/// A voice message: a play button, bars and how long it lasts.
+struct Voice {
+    /// How high each bar is, between 0 and 1.
+    bars: [f32; BARS],
+    duration: Block,
+    color: Color,
+}
+
+/// An icon in a circle of the author's color, and one or two lines beside it.
+struct Card {
+    icon: Icon,
+    title: Block,
+    detail: Option<Block>,
+    color: Color,
+    height: f32,
+}
+
+/// A question and its options, each after a ring.
+struct Poll {
+    question: Block,
+    options: Vec<Block>,
 }
 
 impl<'a> Placed<'a> {
     /// Places `content` at a `scale`. `image` is the picture of the content,
-    /// if it has one that could be read.
+    /// if it has one that could be read, and `color` the color of its author.
     pub(super) fn new(
         pen: &mut Pen,
         content: &Content,
         image: Option<&'a Pixmap>,
+        color: Color,
         scale: f32,
     ) -> Self {
         match (content, image) {
@@ -120,20 +175,43 @@ impl<'a> Placed<'a> {
             (Content::Round { image, .. } | Content::Sticker { image }, None) => {
                 Self::text(pen, &image.label, scale)
             }
-            (Content::Voice { duration, .. }, _) => Self::text(pen, duration, scale),
-            (Content::Card { title, .. }, _) => Self::text(pen, title, scale),
-            (Content::Poll { question, .. }, _) => Self::text(pen, question, scale),
+            (Content::Voice { waveform, duration }, _) => {
+                let (voice, width, height) = Voice::new(pen, waveform, duration, color, scale);
+                Self::boxed(Kind::Voice(voice), width, height)
+            }
+            (
+                Content::Card {
+                    icon,
+                    title,
+                    detail,
+                },
+                _,
+            ) => {
+                let (card, width) = Card::new(pen, *icon, title, detail, color, scale);
+                let height = card.height;
+                Self::boxed(Kind::Card(card), width, height)
+            }
+            (Content::Poll { question, options }, _) => {
+                let (poll, width, height) = Poll::new(pen, question, options, scale);
+                Self::boxed(Kind::Poll(poll), width, height)
+            }
+        }
+    }
+
+    /// What stands inside the padding of a bubble.
+    fn boxed(kind: Kind<'a>, width: f32, height: f32) -> Self {
+        Self {
+            kind,
+            width,
+            height,
+            bare: false,
         }
     }
 
     fn text(pen: &mut Pen, text: &str, scale: f32) -> Self {
         let block = words(pen, text, scale);
-        Self {
-            width: block.width,
-            height: block.height,
-            kind: Kind::Text(block),
-            bare: false,
-        }
+        let (width, height) = (block.width, block.height);
+        Self::boxed(Kind::Text(block), width, height)
     }
 
     fn picture(
@@ -157,19 +235,15 @@ impl<'a> Placed<'a> {
         let (caption_width, caption_height) = caption.as_ref().map_or((0.0, 0.0), |caption| {
             (caption.width, caption.height + CAPTION_GAP * scale)
         });
-        Self {
-            width: width.max(caption_width),
-            height: height + caption_height,
-            bare: false,
-            kind: Kind::Picture {
-                pixels,
-                width,
-                height,
-                plays,
-                badge,
-                caption,
-            },
-        }
+        let kind = Kind::Picture {
+            pixels,
+            width,
+            height,
+            plays,
+            badge,
+            caption,
+        };
+        Self::boxed(kind, width.max(caption_width), height + caption_height)
     }
 
     /// Draws the content with its top left corner at `(left, top)`.
@@ -211,6 +285,9 @@ impl<'a> Placed<'a> {
                     cover(canvas, pixels, &frame, left, top, whole_width, whole_height);
                 }
             }
+            Kind::Voice(voice) => voice.draw(pen, canvas, left, top, scale),
+            Kind::Card(card) => card.draw(pen, canvas, left, top, scale),
+            Kind::Poll(poll) => poll.draw(pen, canvas, left, top, scale),
             Kind::Picture {
                 pixels,
                 width,
@@ -241,6 +318,144 @@ impl<'a> Placed<'a> {
     }
 }
 
+impl Voice {
+    /// The voice message placed, with the width and the height it takes.
+    fn new(
+        pen: &mut Pen,
+        waveform: &[u8],
+        duration: &str,
+        color: Color,
+        scale: f32,
+    ) -> (Self, f32, f32) {
+        let duration = line(pen, duration, NAME_SIZE, Weight::NORMAL, LINE_WIDTH, scale);
+        #[expect(clippy::cast_precision_loss, reason = "there are a few dozen bars")]
+        let wave = BARS as f32 * (BAR + BAR_GAP) - BAR_GAP;
+        let width = (VOICE_BUTTON + wave + 2.0 * PART_GAP) * scale + duration.width;
+        let voice = Self {
+            bars: bars(waveform),
+            duration,
+            color,
+        };
+        (voice, width, VOICE_BUTTON * scale)
+    }
+
+    fn draw(&mut self, pen: &mut Pen, canvas: &mut Pixmap, left: f32, top: f32, scale: f32) {
+        let radius = VOICE_BUTTON * scale / 2.0;
+        let middle = top + radius;
+        draw_play(canvas, left + radius, middle, radius, self.color);
+
+        let mut bar_left = left + (VOICE_BUTTON + PART_GAP) * scale;
+        for bar in self.bars {
+            let height = (BAR_LOWEST + (BAR_HIGHEST - BAR_LOWEST) * bar) * scale;
+            let width = BAR * scale;
+            let shape = rounded(bar_left, middle - height / 2.0, width, height, width / 2.0);
+            if let Some(shape) = shape {
+                fill(canvas, &shape, &plain(self.color));
+            }
+            bar_left += (BAR + BAR_GAP) * scale;
+        }
+        let after = bar_left + (PART_GAP - BAR_GAP) * scale;
+        let above = middle - self.duration.height / 2.0;
+        pen.write(canvas, &mut self.duration, after, above, MUTED);
+    }
+}
+
+impl Card {
+    /// The card placed, with the width it takes.
+    fn new(
+        pen: &mut Pen,
+        icon: Icon,
+        title: &str,
+        detail: &str,
+        color: Color,
+        scale: f32,
+    ) -> (Self, f32) {
+        let room = LINE_WIDTH - ICON - PART_GAP;
+        let title = shortened(title, LONGEST_LINE);
+        let title = line(pen, &title, TEXT_SIZE, Weight::SEMIBOLD, room, scale);
+        let detail = Some(shortened(detail, LONGEST_LINE))
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| line(pen, &detail, NAME_SIZE, Weight::NORMAL, room, scale));
+        let (detail_width, detail_height) = detail
+            .as_ref()
+            .map_or((0.0, 0.0), |detail| (detail.width, detail.height));
+        let width = (ICON + PART_GAP) * scale + title.width.max(detail_width);
+        let card = Self {
+            icon,
+            height: (ICON * scale).max(title.height + detail_height),
+            title,
+            detail,
+            color,
+        };
+        (card, width)
+    }
+
+    fn draw(&mut self, pen: &mut Pen, canvas: &mut Pixmap, left: f32, top: f32, scale: f32) {
+        let radius = ICON * scale / 2.0;
+        let middle = top + self.height / 2.0;
+        if let Some(circle) = PathBuilder::from_circle(left + radius, middle, radius) {
+            fill(canvas, &circle, &plain(self.color));
+        }
+        let corner = radius - ICON_BOX * scale / 2.0;
+        let (icon_left, icon_top) = (left + corner, middle - radius + corner);
+        draw_icon(canvas, self.icon, icon_left, icon_top, scale, self.color);
+
+        let detail_height = self.detail.as_ref().map_or(0.0, |detail| detail.height);
+        let beside = left + (ICON + PART_GAP) * scale;
+        let mut line_top = top + (self.height - self.title.height - detail_height) / 2.0;
+        pen.write(canvas, &mut self.title, beside, line_top, WHITE);
+        line_top += self.title.height;
+        if let Some(detail) = &mut self.detail {
+            pen.write(canvas, detail, beside, line_top, MUTED);
+        }
+    }
+}
+
+impl Poll {
+    /// The poll placed, with the width and the height it takes.
+    fn new(pen: &mut Pen, question: &str, options: &[String], scale: f32) -> (Self, f32, f32) {
+        let question = shortened(question, LONGEST_QUESTION);
+        let weight = Weight::SEMIBOLD;
+        let question = line(pen, &question, TEXT_SIZE, weight, LINE_WIDTH, scale);
+        let room = LINE_WIDTH - RING - PART_GAP;
+        let options: Vec<Block> = options
+            .iter()
+            .take(MOST_OPTIONS)
+            .map(|option| {
+                let option = shortened(option, LONGEST_OPTION);
+                line(pen, &option, TEXT_SIZE, Weight::NORMAL, room, scale)
+            })
+            .collect();
+        let (mut width, mut height) = (question.width, question.height);
+        for option in &options {
+            width = width.max((RING + PART_GAP) * scale + option.width);
+            height += OPTION_GAP * scale + option.height;
+        }
+        (Self { question, options }, width, height)
+    }
+
+    fn draw(&mut self, pen: &mut Pen, canvas: &mut Pixmap, left: f32, top: f32, scale: f32) {
+        pen.write(canvas, &mut self.question, left, top, WHITE);
+        let mut option_top = top + self.question.height;
+        let radius = RING * scale / 2.0;
+        let stroke = Stroke {
+            width: RING_LINE * scale,
+            ..Stroke::default()
+        };
+        for option in &mut self.options {
+            option_top += OPTION_GAP * scale;
+            // The ring stands in the middle of the first line.
+            let middle = option_top + TEXT_SIZE.1 * scale / 2.0;
+            if let Some(ring) = PathBuilder::from_circle(left + radius, middle, radius) {
+                canvas.stroke_path(&ring, &plain(MUTED), &stroke, Transform::identity(), None);
+            }
+            let beside = left + (RING + PART_GAP) * scale;
+            pen.write(canvas, option, beside, option_top, WHITE);
+            option_top += option.height;
+        }
+    }
+}
+
 /// The words of a message, laid out as its text is.
 fn words(pen: &mut Pen, text: &str, scale: f32) -> Block {
     pen.block(
@@ -249,6 +464,106 @@ fn words(pen: &mut Pen, text: &str, scale: f32) -> Block {
         Weight::NORMAL,
         LINE_WIDTH * scale,
     )
+}
+
+/// `text` in letters of a `size`, in lines no wider than `room`.
+fn line(
+    pen: &mut Pen,
+    text: &str,
+    size: (f32, f32),
+    weight: Weight,
+    room: f32,
+    scale: f32,
+) -> Block {
+    pen.block(text, (size.0 * scale, size.1 * scale), weight, room * scale)
+}
+
+/// The bars a voice message is drawn as, each between 0 and 1: the loudest
+/// moment of the share of the `waveform` the bar stands for.
+fn bars(waveform: &[u8]) -> [f32; BARS] {
+    let mut bars = [0.0; BARS];
+    if waveform.is_empty() {
+        return bars;
+    }
+    for (index, bar) in bars.iter_mut().enumerate() {
+        let start = index * waveform.len() / BARS;
+        let end = ((index + 1) * waveform.len() / BARS).max(start + 1);
+        let loudest = waveform[start..end].iter().copied().max().unwrap_or(0);
+        *bar = f32::from(loudest.min(LOUDEST)) / f32::from(LOUDEST);
+    }
+    bars
+}
+
+/// Draws `icon` in white in the square whose top left corner is at
+/// `(left, top)`, on a circle of the `back` color.
+fn draw_icon(canvas: &mut Pixmap, icon: Icon, left: f32, top: f32, scale: f32, back: Color) {
+    // The drawings are made on a grid of 18 by 18.
+    let at = |x: f32, y: f32| (left + x * scale, top + y * scale);
+    let dot = |canvas: &mut Pixmap, x: f32, y: f32, radius: f32, color: Color| {
+        let (x, y) = at(x, y);
+        if let Some(dot) = PathBuilder::from_circle(x, y, radius * scale) {
+            fill(canvas, &dot, &plain(color));
+        }
+    };
+    let shape = |canvas: &mut Pixmap, corners: &[(f32, f32)]| {
+        let mut path = PathBuilder::new();
+        for (index, (x, y)) in corners.iter().enumerate() {
+            let (x, y) = at(*x, *y);
+            if index == 0 {
+                path.move_to(x, y);
+            } else {
+                path.line_to(x, y);
+            }
+        }
+        path.close();
+        if let Some(path) = path.finish() {
+            fill(canvas, &path, &plain(WHITE));
+        }
+    };
+
+    match icon {
+        // A note: a head, a stem and a flag.
+        Icon::Audio => {
+            dot(canvas, 6.0, 14.0, 3.2, WHITE);
+            shape(canvas, &[(7.7, 3.0), (9.2, 3.0), (9.2, 14.0), (7.7, 14.0)]);
+            shape(canvas, &[(9.2, 3.0), (14.5, 4.8), (14.5, 8.0), (9.2, 6.2)]);
+        }
+        // A sheet of paper with a corner cut off.
+        Icon::File => shape(
+            canvas,
+            &[
+                (4.0, 1.5),
+                (10.5, 1.5),
+                (14.0, 5.0),
+                (14.0, 16.5),
+                (4.0, 16.5),
+            ],
+        ),
+        // A pin: a head with a hole in it and a point under it.
+        Icon::Place => {
+            dot(canvas, 9.0, 7.0, 5.2, WHITE);
+            shape(canvas, &[(4.6, 9.8), (13.4, 9.8), (9.0, 17.0)]);
+            dot(canvas, 9.0, 7.0, 2.0, back);
+        }
+        // A person: a head and shoulders.
+        Icon::Contact => {
+            dot(canvas, 9.0, 5.8, 3.3, WHITE);
+            let mut shoulders = PathBuilder::new();
+            let ((x, y), (right, _)) = (at(3.0, 16.0), at(15.0, 16.0));
+            let (_, above) = at(3.0, 9.0);
+            shoulders.move_to(x, y);
+            shoulders.cubic_to(x, above, right, above, right, y);
+            shoulders.close();
+            if let Some(shoulders) = shoulders.finish() {
+                fill(canvas, &shoulders, &plain(WHITE));
+            }
+        }
+        Icon::Other => {
+            for x in [3.5, 9.0, 14.5] {
+                dot(canvas, x, 9.0, 1.8, WHITE);
+            }
+        }
+    }
 }
 
 /// A few words in small letters, as on a badge.

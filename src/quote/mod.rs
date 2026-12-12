@@ -447,7 +447,7 @@ impl<'a> Layout<'a> {
             let name_width = (line_width - after_name).max(line_width * NAME_SHARE);
             let name =
                 named.then(|| pen.block(&name, scaled(NAME_SIZE), Weight::SEMIBOLD, name_width));
-            let content = Placed::new(pen, &quote.content, image.as_ref(), scale);
+            let content = Placed::new(pen, &quote.content, image.as_ref(), author.color(), scale);
 
             let (name_width, name_height) = name
                 .as_ref()
@@ -781,7 +781,7 @@ fn nearest(coordinate: f32) -> i32 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Author, Content, Image, Quote, Status, Sticker, clock, render, size};
+    use super::{Author, Content, Icon, Image, Quote, Status, Sticker, clock, render, size};
 
     const RED_PHOTO: &[u8] = include_bytes!("../fixtures/red.jpg");
     /// The color of the bubble, and the name colors of the authors 0, 2 and 5.
@@ -791,6 +791,8 @@ mod tests {
     const BLUE: [u8; 4] = [0x2A, 0x9E, 0xF1, 0xFF];
     const WHITE: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
     const GREEN: [u8; 4] = [0x00, 0xC8, 0x00, 0xFF];
+    /// The color of what is said in passing: a duration, the size of a file.
+    const MUTED: [u8; 4] = [0x9A, 0xA4, 0xB5, 0xFF];
 
     fn quote(id: i64, name: &str, text: &str) -> Quote {
         Quote {
@@ -855,6 +857,32 @@ mod tests {
             },
         };
         with_content(quote(1, "Ann", ""), content)
+    }
+
+    /// A voice message of the violet author, with these bars.
+    fn voice(waveform: Vec<u8>) -> Quote {
+        let content = Content::Voice {
+            waveform,
+            duration: "0:07".to_owned(),
+        };
+        with_content(quote(2, "Hlumak", ""), content)
+    }
+
+    fn card(icon: Icon, title: &str, detail: &str) -> Quote {
+        let content = Content::Card {
+            icon,
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+        };
+        with_content(quote(2, "Hlumak", ""), content)
+    }
+
+    fn poll(question: &str, options: &[&str]) -> Quote {
+        let content = Content::Poll {
+            question: question.to_owned(),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+        };
+        with_content(quote(2, "Hlumak", ""), content)
     }
 
     /// The pixel at a point given in the units the layout is designed in, of
@@ -1383,6 +1411,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_voice_message_is_a_play_button_and_bars_in_the_color_of_the_author() {
+        let quiet = render(&[voice(vec![0; 40])]).unwrap();
+        let loud = render(&[voice(vec![31; 40])]).unwrap();
+        let unknown = render(&[voice(Vec::new())]).unwrap();
+
+        assert!(count(&loud, VIOLET) > count(&quiet, VIOLET) + 500);
+        assert_eq!(unknown, quiet, "no bars are low bars");
+        assert!(count(&loud, MUTED) > 20, "the duration");
+
+        // Without a name the only white is the triangle of the button, and
+        // what it stands on is the color of the author.
+        let mut nameless = voice(vec![0; 40]);
+        nameless.author.name = String::new();
+        let shown = render(&[nameless]).unwrap();
+        let pixels = pixels(&shown);
+        let white: Vec<usize> = (0..pixels.len())
+            .filter(|at| pixels[*at] == WHITE)
+            .collect();
+        assert!(white.len() > 20, "{}", white.len());
+        let mut beside = white[white.len() / 2];
+        while pixels[beside] == WHITE {
+            beside -= 1;
+        }
+        assert_eq!(pixels[beside - 3], VIOLET);
+    }
+
+    #[test]
+    fn a_voice_message_keeps_its_loud_moments_however_many_bars_it_has() {
+        let mut peak = vec![0; 100];
+        peak[57] = 31;
+        let (peaked, quiet) = (
+            render(&[voice(peak)]).unwrap(),
+            render(&[voice(vec![0; 100])]).unwrap(),
+        );
+        assert!(count(&peaked, VIOLET) > count(&quiet, VIOLET));
+
+        let few = render(&[voice(vec![31; 3])]).unwrap();
+        assert_eq!(few, render(&[voice(vec![31; 40])]).unwrap());
+    }
+
+    #[test]
+    fn a_card_shows_an_icon_and_two_lines() {
+        let full = render(&[card(Icon::File, "звіт.pdf", "1,4 КБ")]).unwrap();
+        let short = render(&[card(Icon::File, "звіт.pdf", "")]).unwrap();
+
+        assert!(count(&full, MUTED) > 20, "the detail");
+        assert_eq!(count(&short, MUTED), 0);
+        assert!(full.height >= short.height);
+        assert!(count(&full, VIOLET) > 2_000, "the circle of the icon");
+    }
+
+    #[test]
+    fn each_icon_is_a_drawing_of_its_own() {
+        let icons = [
+            Icon::Audio,
+            Icon::File,
+            Icon::Place,
+            Icon::Contact,
+            Icon::Other,
+        ];
+        let drawn: Vec<Sticker> = icons
+            .iter()
+            .map(|icon| render(&[card(*icon, "назва", "")]).unwrap())
+            .collect();
+
+        for (one, first) in drawn.iter().enumerate() {
+            for second in &drawn[one + 1..] {
+                assert_ne!(first, second);
+            }
+        }
+    }
+
+    #[test]
+    fn a_poll_lists_its_options_under_the_question() {
+        let one = render(&[poll("Що їмо?", &["Борщ"])]).unwrap();
+        let three = render(&[poll("Що їмо?", &["Борщ", "Вареники", "Сало"])]).unwrap();
+
+        assert!(three.height > one.height);
+        assert!(
+            count(&three, MUTED) > count(&one, MUTED),
+            "a ring before each"
+        );
+    }
+
+    #[test]
+    fn long_polls_and_long_file_names_still_fit_the_sticker() {
+        let long = "щ".repeat(200);
+        let poll = Content::Poll {
+            question: long.clone(),
+            options: vec!["ж".repeat(100); 12],
+        };
+        let card = Content::Card {
+            icon: Icon::File,
+            title: long.clone(),
+            detail: long,
+        };
+        for content in [poll, card] {
+            let shown = render(&[with_content(quote(1, "Ann", ""), content)]).unwrap();
+            assert!(shown.width <= 512 && shown.height <= 512);
+        }
+    }
+
     /// Writes a sticker with a message of every kind to the file named by
     /// `QUOTE_SAMPLE`, to look at: `QUOTE_SAMPLE=sample.webp cargo test sample -- --ignored`.
     #[test]
@@ -1418,6 +1549,13 @@ mod tests {
                 },
             ),
             sticker(picture(300, 200, GREEN)),
+            voice((0..64_u8).map(|bar| bar % 8 * 4 + bar % 3).collect()),
+            card(Icon::Audio, "Океан Ельзи — Обійми", "3:44"),
+            card(Icon::File, "звіт за грудень.pdf", "1,4 МБ"),
+            card(Icon::Place, "Львівська опера", "проспект Свободи, 28"),
+            card(Icon::Contact, "Тарас Шевченко", "+380 44 000 00 00"),
+            card(Icon::Other, "Повідомлення", ""),
+            poll("Що їмо?", &["Борщ", "Вареники", "Сало"]),
         ];
         std::fs::write(path, render(&quotes).unwrap().webp).unwrap();
     }
