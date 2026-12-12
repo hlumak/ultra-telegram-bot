@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use frankenstein::methods::{SendChatActionParams, SendMessageParams};
 use frankenstein::types::{
     ChatAction, ChatType, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message,
-    ReplyMarkup, ReplyParameters,
+    MessageEntity, ReplyMarkup, ReplyParameters,
 };
 use frankenstein::{AsyncTelegramApi, Error, ParseMode};
 use reqwest::multipart::{Form, Part};
@@ -196,14 +196,21 @@ pub async fn reply_text(bot: &Bot, message: &Message, text: &str) -> Result<(), 
     bot.send_message(&params).await.map(drop)
 }
 
-/// Sends `text` as a reply to `message`, exactly as written and without a
-/// link preview, and returns the id of the message sent.
-pub async fn reply_plain(bot: &Bot, message: &Message, text: &str) -> Result<i32, Error> {
+/// Sends `text` as a reply to `message`, exactly as written but for the
+/// `entities` that format parts of it, and without a link preview. Returns
+/// the id of the message sent.
+pub async fn reply_plain(
+    bot: &Bot,
+    message: &Message,
+    text: &str,
+    entities: Vec<MessageEntity>,
+) -> Result<i32, Error> {
     let target = Target::of(message);
     let params = SendMessageParams::builder()
         .chat_id(target.chat_id)
         .maybe_message_thread_id(target.thread_id)
         .text(text)
+        .maybe_entities((!entities.is_empty()).then_some(entities))
         .link_preview_options(LinkPreviewOptions::builder().is_disabled(true).build())
         .reply_parameters(reply_to(message))
         .build();

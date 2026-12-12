@@ -3,7 +3,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use frankenstein::types::{ChatAction, ChatType, Message};
+use frankenstein::types::{ChatAction, ChatType, Message, MessageEntity, MessageEntityType};
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
@@ -12,7 +12,7 @@ use crate::handlers::download::text_of;
 use crate::llm::{Call, Llm, Reply, Step};
 use crate::members::Members;
 use crate::telegram::{Target, is_group, reply_plain, with_chat_action};
-use crate::trokhym::{self, Memory, Said};
+use crate::trokhym::{self, Memory, Outgoing, Said};
 
 /// Remembers a plain message of a group and, when it calls Трохим, answers
 /// it. A failure is logged and the chat hears nothing: he is not worth an
@@ -79,12 +79,27 @@ async fn answer(app: &App, talk: &Talk, message: &Message, line: &str) -> Result
     )
     .await?;
 
-    let text = match reply {
+    let answer = match reply {
         Reply::Text(text) => trokhym::outgoing(&text),
-        Reply::Declined => trokhym::DECLINED.to_owned(),
+        Reply::Declined => Outgoing {
+            text: trokhym::DECLINED.to_owned(),
+            ..Outgoing::default()
+        },
     };
-    let sent = reply_plain(&app.bot, message, &text).await?;
-    talk.memory.said(chat_id, sent, &text);
+    // Telegram counts in sixteen bits: an answer is far shorter than that.
+    let code = (answer.code.iter())
+        .filter_map(|code| {
+            let entity = MessageEntity::builder()
+                .type_field(MessageEntityType::Pre)
+                .offset(u16::try_from(code.offset).ok()?)
+                .length(u16::try_from(code.length).ok()?)
+                .maybe_language(code.language.clone())
+                .build();
+            Some(entity)
+        })
+        .collect();
+    let sent = reply_plain(&app.bot, message, &answer.text, code).await?;
+    talk.memory.said(chat_id, sent, &answer.text);
     Ok(())
 }
 
@@ -369,6 +384,29 @@ mod tests {
         );
         // The second answer is written once the first is said.
         assert!(asked[1].contains("Трохим: Шо треба?"), "{}", asked[1]);
+    }
+
+    #[tokio::test]
+    async fn code_in_his_answer_is_sent_as_code() {
+        const CODE: (u16, &str) = (
+            200,
+            r#"{"content":[{"type":"text","text":"Ось:\n```c\nint x;\n```"}],
+                "stop_reason":"end_turn"}"#,
+        );
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![CODE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+
+        app.handle(group_message("Трохиме, напиши код")).await;
+
+        let sent = body(&telegram.requests()[0]);
+        assert_eq!(sent["text"], "Ось:\nint x;");
+        assert_eq!(
+            sent["entities"],
+            json!([{"type": "pre", "offset": 5, "length": 6, "language": "c"}])
+        );
+        assert!(sent.get("parse_mode").is_none(), "{sent}");
     }
 
     #[tokio::test]

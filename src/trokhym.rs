@@ -47,8 +47,9 @@ pub const PERSONA: &str = "\
 модель», «я не можу допомогти з цим», «чим можу допомогти». Якщо чогось робити не хочеш — \
 відшиваєш одним реченням, як Трохим, і все.
 - Відповідаєш тією мовою, якою до тебе звернулися.
-- Пишеш звичайним текстом: без markdown, зірочок, заголовків і списків. Не починаєш \
-відповідь зі свого імені.
+- Пишеш звичайним текстом: без markdown, зірочок, заголовків і списків. Єдиний виняток — \
+код: його завжди береш між двома рядками з ```, після перших ``` — назва мови. Не \
+починаєш відповідь зі свого імені.
 
 Чат приходить тобі всередині <chat>…</chat>: рядки «Ім'я: текст», після чату \
 сказано, на яке з повідомлень ти відповідаєш: поки ти був зайнятий, після нього могли \
@@ -123,16 +124,93 @@ pub fn names_him(text: &str, bot_username: &str) -> bool {
     !bot_username.is_empty() && text.contains(&format!("@{}", bot_username.to_lowercase()))
 }
 
+/// The line that opens and closes a piece of code in what the model writes.
+const FENCE: &str = "```";
+/// How much of the name of a language is kept, in characters.
+const LONGEST_LANGUAGE: usize = 20;
+
+/// His answer as it goes to the chat.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outgoing {
+    pub text: String,
+    /// The pieces of `text` that are code, in the order they come.
+    pub code: Vec<Code>,
+}
+
+/// A piece of an answer that is code, to be shown as such.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Code {
+    /// Where it starts and how long it is, in UTF-16 code units, which is
+    /// how Telegram counts.
+    pub offset: usize,
+    pub length: usize,
+    /// The language it is written in, if the model named one.
+    pub language: Option<String>,
+}
+
 /// His answer as it goes to the chat: without the space around it, with every
-/// "@" made harmless so that a username he writes tags nobody, and short
-/// enough for one message.
-pub fn outgoing(answer: &str) -> String {
-    answer
-        .trim()
-        .replace('@', "@\u{200b}")
-        .chars()
-        .take(LONGEST_ANSWER)
-        .collect()
+/// "@" made harmless so that a username he writes tags nobody, short enough
+/// for one message, and with the code the model fenced told apart from the
+/// rest. The fences themselves are left out.
+pub fn outgoing(answer: &str) -> Outgoing {
+    let mut text = String::new();
+    let mut code = Vec::new();
+    // Where the piece of code being read starts, and its language.
+    let mut open: Option<(usize, Option<String>)> = None;
+
+    for line in answer.trim().lines() {
+        let Some(after) = line.trim_start().strip_prefix(FENCE) else {
+            if open.is_some() {
+                text.push_str(line);
+            } else {
+                text.push_str(&line.replace('@', "@\u{200b}"));
+            }
+            text.push('\n');
+            continue;
+        };
+        match open.take() {
+            None => open = Some((units(&text), language(after))),
+            Some((offset, language)) => code.extend(piece(&text, offset, language)),
+        }
+    }
+    // A fence the model did not close holds code to the end.
+    if let Some((offset, language)) = open {
+        code.extend(piece(&text, offset, language));
+    }
+
+    let text: String = text.trim_end().chars().take(LONGEST_ANSWER).collect();
+    let end = units(&text);
+    for piece in &mut code {
+        piece.length = piece.length.min(end.saturating_sub(piece.offset));
+    }
+    code.retain(|piece| piece.length > 0);
+    Outgoing { text, code }
+}
+
+/// The code that `text` holds from `offset` to its end, less the line break
+/// that ends it. `None` if there is none.
+fn piece(text: &str, offset: usize, language: Option<String>) -> Option<Code> {
+    let length = units(text.trim_end()).checked_sub(offset)?;
+    (length > 0).then_some(Code {
+        offset,
+        length,
+        language,
+    })
+}
+
+/// The language named after a fence: letters, digits and the signs of "c++"
+/// and "c#".
+fn language(named: &str) -> Option<String> {
+    let name: String = (named.trim().chars())
+        .take_while(|letter| letter.is_alphanumeric() || "+#-_".contains(*letter))
+        .take(LONGEST_LANGUAGE)
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The length of `text` in UTF-16 code units.
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 /// Somebody who is in a chat with him.
@@ -420,7 +498,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Memory, PERSONA, Present, Said, names_him, outgoing, past, read_from, request, roster,
+        Code, Memory, PERSONA, Present, Said, names_him, outgoing, past, read_from, request, roster,
     };
 
     #[test]
@@ -571,8 +649,58 @@ mod tests {
     fn an_answer_tags_nobody_and_fits_a_message() {
         let answer = outgoing(&format!("  @ann {}", "я".repeat(5000)));
 
-        assert!(answer.starts_with("@\u{200b}ann "), "{answer:.20}");
-        assert!(answer.chars().count() <= 4000);
+        assert!(
+            answer.text.starts_with("@\u{200b}ann "),
+            "{:.20}",
+            answer.text
+        );
+        assert!(answer.text.chars().count() <= 4000);
+        assert_eq!(answer.code, []);
+    }
+
+    #[test]
+    fn fenced_code_is_told_apart_and_its_fences_are_left_out() {
+        let answer =
+            outgoing("Ось, 😀:\n```asm\nmov eax, 1\n  int 0x80 ; @x\n```\nі все.\n```\nls\n```");
+
+        assert_eq!(
+            answer.text,
+            "Ось, 😀:\nmov eax, 1\n  int 0x80 ; @x\nі все.\nls"
+        );
+        // The emoji takes two units, so the code starts at the ninth.
+        let asm = "mov eax, 1\n  int 0x80 ; @x".len();
+        assert_eq!(
+            answer.code,
+            [
+                Code {
+                    offset: 9,
+                    length: asm,
+                    language: Some("asm".to_owned()),
+                },
+                Code {
+                    offset: 9 + asm + 1 + "і все.\n".chars().count(),
+                    length: 2,
+                    language: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fence_left_open_holds_code_to_the_end() {
+        let answer = outgoing("дивись\n```\nfn main() {}\n\n");
+        assert_eq!(answer.text, "дивись\nfn main() {}");
+        assert_eq!(answer.code.len(), 1);
+        assert_eq!((answer.code[0].offset, answer.code[0].length), (7, 12));
+    }
+
+    #[test]
+    fn code_cut_with_a_long_answer_ends_where_the_answer_does() {
+        let answer = outgoing(&format!("```\n{}\n```\nкінець", "x".repeat(5000)));
+        assert_eq!(answer.text.chars().count(), 4000);
+        assert_eq!((answer.code[0].offset, answer.code[0].length), (0, 4000));
+
+        assert_eq!(outgoing("```\n```").code, []);
     }
 
     #[test]
