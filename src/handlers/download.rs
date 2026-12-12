@@ -67,6 +67,10 @@ async fn post(app: &App, downloader: &Downloader, message: &Message, link: &Url)
             info!(%link, "the post needs a login");
             return Ok(reply_text(&app.bot, message, texts::LOGIN_REQUIRED).await?);
         }
+        Err(DownloadError::Refused) => {
+            warn!(%link, "the site turned the bot away");
+            return Ok(reply_text(&app.bot, message, texts::DOWNLOAD_FAILED).await?);
+        }
         Err(DownloadError::Failed(error)) => {
             warn!(%link, "download failed: {error:#}");
             return Ok(reply_text(&app.bot, message, texts::DOWNLOAD_FAILED).await?);

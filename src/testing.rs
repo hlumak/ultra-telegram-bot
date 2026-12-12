@@ -126,6 +126,10 @@ impl Server {
 
 /// Starts a server that answers one request per reply, each with the given
 /// status and JSON body. Once the replies run out it refuses connections.
+///
+/// A "sending a file…" status is the exception: it is answered without using
+/// up a reply and is not kept. Whether the bot gets to send one depends on
+/// how fast the work it accompanies is done, which a test cannot know.
 pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -133,10 +137,16 @@ pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
 
     let seen = Arc::clone(&requests);
     tokio::spawn(async move {
-        for (status, reply) in replies {
+        let mut replies = replies.into_iter().peekable();
+        while replies.peek().is_some() {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
-            seen.lock().unwrap().push(request);
+            let (status, reply) = if is_status(&request) {
+                DONE
+            } else {
+                seen.lock().unwrap().push(request);
+                replies.next().unwrap()
+            };
 
             let response = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
@@ -147,6 +157,12 @@ pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
         }
     });
     Server { url, requests }
+}
+
+/// Whether the request only sets the status a chat shows while the bot works.
+fn is_status(request: &str) -> bool {
+    let path = request.split(' ').nth(1).unwrap_or_default();
+    path.ends_with("/sendChatAction")
 }
 
 /// Reads one request to its end: the head and as much body as it announces.

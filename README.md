@@ -3,8 +3,8 @@
 <img src="assets/avatar.png" alt="Bot avatar" width="160" align="right">
 
 A fast multitool Telegram bot for group chats, written in Rust. It tags everyone,
-turns TikTok, Instagram and Pinterest links into videos and photos, converts the
-money people mention, makes quote stickers out of messages, plays games of chance,
+turns TikTok, Instagram and Pinterest links into videos and photos, finds songs
+by name and sends them as audio, converts the money people mention, makes quote stickers out of messages, plays games of chance,
 and removes reply keyboards other bots leave behind.
 
 This is a rewrite of the original Node.js bot; the old code is in the git history.
@@ -17,6 +17,11 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   - TikTok videos and photo posts
   - Instagram reels and videos (photo posts need a login, see below)
   - Pinterest pins, including `pin.it` short links
+- **Music**: `/music lady gaga the dead dance` answers with a list of songs, and
+  the one picked arrives as audio with its artist, title and cover
+  - Searches the catalog of YouTube Music, so the list is album tracks rather
+    than video clips and re-uploads
+  - A song sent once is sent again at once, from Telegram's own copy
 - **Currency conversion**: write "50 баксов", "100€", "2к грн" or "0.1 btc" and
   the bot answers with the amount in hryvnias, dollars, euros, pounds and zlotys
   - Reads UAH, USD, EUR, GBP, PLN, BTC, ETH and TON, by sign, code or name
@@ -42,6 +47,7 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 | `/tag_all_without_msg` | Tag everyone, without the tag message |
 | `/set_tag_msg` | Set the tag message (reply to a message, or send it to the bot privately) |
 | `/dl <link>` | Download the video or photos behind a link |
+| `/music <name>` | Find a song by name and send it as audio |
 | `/q [n]` | Make a quote sticker of the message replied to; `n` adds its neighbors (up to 10) |
 | `/qs [emoji]` | Save the quote sticker replied to into the group's sticker pack |
 | `/qd` | Remove the sticker replied to from the group's sticker pack |
@@ -93,8 +99,9 @@ updated daily. Nothing is installed system-wide.
 | `DATA_DIR` | no | Where the database and sessions live (default `data`) |
 | `LIBS_DIR` | no | Where the download tools live (default `libs`) |
 | `MAX_DOWNLOADS` | no | How many downloads run at once (default: one per CPU core, at most 3) |
-| `COOKIES_FILE` | no | A `cookies.txt` of a logged-in browser session; Instagram photo posts need one |
+| `COOKIES_FILE` | no | A `cookies.txt` of a logged-in browser session; Instagram photo posts need one, and so may `/music` on a server |
 | `THIRD_PARTY_FALLBACK` | no | Set to `1` to fetch TikTok posts blocked in the bot's region through tikwm.com, which then sees the links |
+| `MUSIC_PROXY` | no | A proxy to fetch songs through, such as `socks5://127.0.0.1:1080`; see "Music on a server" |
 | `BOT_API_URL` | no | Address of a self-hosted Bot API server to use instead of Telegram's |
 
 `.env`, `data/` and `libs/` are git-ignored: the token never goes into the repository.
@@ -117,6 +124,29 @@ press Start in the bot, and it becomes yours to hand out:
   only.
 - In an allowed group every member can use the bot.
 - Groups the bot already served before `ADMIN_ID` was set stay allowed.
+
+## Music on a server
+
+Songs are found in the catalog of YouTube Music and fetched from YouTube with
+`yt-dlp`. From a home connection that works as it is. From a hosting provider's
+address YouTube usually answers "Sign in to confirm you're not a bot": the
+search still works, and every song then ends with "the source turns the bot's
+server away". There are two ways around it:
+
+- `MUSIC_PROXY`: an address YouTube does not turn away, in the form
+  `yt-dlp --proxy` takes. Only the songs go through it.
+- `COOKIES_FILE`: the `cookies.txt` of a logged-in YouTube session. Use a spare
+  account: YouTube may restrict one that a tool uses, and the cookies expire.
+  Export it from a private window that is closed right after, or the browser
+  goes on using the session and the file stops working early. The bot must be
+  able to write to the file, since `yt-dlp` keeps it current. With a cookies
+  file the bot also installs [Deno](https://deno.com) into `libs/` (about
+  100 MB): YouTube gives a logged-in session puzzles that take a JavaScript
+  runtime to solve, and a song then takes about 350 MB of memory for a few
+  seconds.
+
+The file is the audio YouTube already has (AAC, about 130 kbit/s) put into an
+M4A as it is, so nothing is encoded on the server.
 
 ## Small servers
 

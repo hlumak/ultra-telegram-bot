@@ -21,6 +21,8 @@ pub struct Config {
     /// Whether posts blocked in the bot's region may be fetched through an
     /// outside service, which then sees the links.
     pub third_party_fallback: bool,
+    /// A proxy to fetch songs through, for servers `YouTube` turns away.
+    pub music_proxy: Option<String>,
     /// The owner's numeric Telegram id. `None` leaves the bot open to everyone.
     pub admin_id: Option<u64>,
 }
@@ -73,6 +75,7 @@ impl Config {
             max_downloads,
             third_party_fallback: get("THIRD_PARTY_FALLBACK")
                 .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on")),
+            music_proxy: get("MUSIC_PROXY").map(|proxy| proxy.trim().to_owned()),
             admin_id,
         })
     }
@@ -109,6 +112,7 @@ mod tests {
         assert!(config.cookies_file.is_none());
         assert!(config.max_downloads.is_none());
         assert!(!config.third_party_fallback);
+        assert!(config.music_proxy.is_none());
         assert!(config.admin_id.is_none());
     }
 

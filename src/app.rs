@@ -1,6 +1,6 @@
 //! Shared state and the routing of incoming messages to handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -13,10 +13,13 @@ use crate::downloader::Downloader;
 use crate::games;
 use crate::handlers::access::Press;
 use crate::handlers::admin_screens::Tap;
-use crate::handlers::{about, access, admin, convert, download, keyboard, quote, random, tag};
+use crate::handlers::{
+    about, access, admin, convert, download, keyboard, music, quote, random, tag,
+};
 use crate::media_links;
 use crate::members::Members;
 use crate::money;
+use crate::music::{Catalog, YOUTUBE_MUSIC};
 use crate::rates::Rates;
 use crate::store::Store;
 use crate::telegram::{Bot, is_group, is_private};
@@ -31,11 +34,29 @@ pub struct App {
     /// `None` when the download tools could not be installed.
     pub downloader: Option<Arc<Downloader>>,
     pub rates: Rates,
+    /// Where songs are searched for.
+    pub catalog: Catalog,
     /// The owner, who decides who may use the bot. `None` leaves it open to everyone.
     pub admin_id: Option<u64>,
     /// Users who ran `/set_tag_msg` in a group and now owe the bot a private
     /// message with the new content: user id → group chat id.
     pending_tag_setups: Mutex<HashMap<u64, i64>>,
+    /// The lists of songs one of which is being fetched right now, each by
+    /// its chat and message id: a second press on such a list waits its turn.
+    songs_loading: Mutex<HashSet<(i64, i32)>>,
+}
+
+/// Holds a list of songs while one of them is fetched, and lets go of it
+/// when dropped, however the fetching ends.
+pub struct SongClaim<'a> {
+    app: &'a App,
+    list: (i64, i32),
+}
+
+impl Drop for SongClaim<'_> {
+    fn drop(&mut self) {
+        self.app.songs_loading().remove(&self.list);
+    }
 }
 
 impl App {
@@ -48,6 +69,7 @@ impl App {
         downloader: Option<Arc<Downloader>>,
         rates: Rates,
     ) -> Self {
+        let catalog = Catalog::new(bot.http(), YOUTUBE_MUSIC.to_owned());
         Self {
             bot,
             bot_id,
@@ -56,8 +78,10 @@ impl App {
             members,
             downloader,
             rates,
+            catalog,
             admin_id: None,
             pending_tag_setups: Mutex::default(),
+            songs_loading: Mutex::default(),
         }
     }
 
@@ -113,6 +137,9 @@ impl App {
         if let Some(press) = Press::parse(data) {
             return access::answer_request(self, query, press).await;
         }
+        if let Some(id) = music::picked(data) {
+            return music::pick(self, query, id).await;
+        }
 
         // What is left is the button that removes an answer of the bot.
         let chat_id = access::message_of(query).map(|(chat_id, _)| chat_id);
@@ -151,6 +178,7 @@ impl App {
             }
             Some(Command::SetTagMessage) => tag::start_setup(self, message).await,
             Some(Command::Download) => download::command(self, message).await,
+            Some(Command::Music) => music::command(self, message).await,
             Some(Command::ToggleGames) => random::toggle(self, message).await,
             Some(Command::Quote) => quote::make(self, message).await,
             Some(Command::SaveQuote) => quote::save(self, message).await,
@@ -206,6 +234,21 @@ impl App {
                 .new_chat_members
                 .as_ref()
                 .is_some_and(|members| members.iter().any(|user| user.id == self.bot_id))
+    }
+
+    /// Takes the list of songs in `message_id` of `chat_id` for one fetch.
+    /// `None` when a fetch from that list is already running.
+    pub fn claim_song_list(&self, chat_id: i64, message_id: i32) -> Option<SongClaim<'_>> {
+        let list = (chat_id, message_id);
+        // The lock is let go before the claim exists: a claim takes it again when dropped.
+        let free = self.songs_loading().insert(list);
+        free.then(|| SongClaim { app: self, list })
+    }
+
+    fn songs_loading(&self) -> MutexGuard<'_, HashSet<(i64, i32)>> {
+        self.songs_loading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn pending_tag_setups(&self) -> MutexGuard<'_, HashMap<u64, i64>> {

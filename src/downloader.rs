@@ -1,7 +1,7 @@
 //! Downloads the videos and photos behind the supported links.
 //!
-//! Two tools do the work: `yt-dlp` fetches videos and `gallery-dl` fetches
-//! photos. The bot keeps its own copies of both, and of `ffmpeg`, in a project
+//! Two tools do the work: `yt-dlp` fetches videos and songs, and `gallery-dl`
+//! fetches photos. The bot keeps its own copies of both, and of `ffmpeg`, in a project
 //! folder: it installs what is missing and updates them daily, so nothing but
 //! Python has to be on the machine.
 //!
@@ -24,16 +24,23 @@ use yt_dlp::client::deps::LibraryInstaller;
 use yt_dlp::executor::Executor;
 
 use crate::media_links;
+use crate::music::{self, Song};
 
 /// The Bot API refuses uploads larger than this.
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// ... and photos larger than this.
 const MAX_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+/// ... and thumbnails larger than this.
+const MAX_COVER_BYTES: u64 = 200 * 1024;
 /// How many files one link may turn into: two full albums.
 const MAX_FILES: usize = 20;
 /// The most downloads that run at once unless `MAX_DOWNLOADS` asks for more.
 const MAX_CONCURRENCY: u32 = 3;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(3);
+/// Listing the songs that match a query downloads nothing, so it is quick or stuck.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// The side of the square cover sent with a song: the most Telegram shows.
+const COVER_SIDE: u32 = 320;
 const INSTALL_TIMEOUT: Duration = Duration::from_mins(5);
 const HTTP_TIMEOUT: Duration = Duration::from_mins(1);
 /// A download that fails on a network hiccup is tried again.
@@ -42,6 +49,12 @@ const ATTEMPTS: u32 = 3;
 const UPDATE_EVERY: Duration = Duration::from_hours(24);
 const UPDATE_CHECK_EVERY: Duration = Duration::from_hours(1);
 const UPDATE_STAMP: &str = ".yt-dlp-updated";
+/// Where Deno, the JavaScript runtime `yt-dlp` solves `YouTube`'s puzzles with, is published.
+const DENO_RELEASES: &str = "https://github.com/denoland/deno/releases/latest/download";
+/// `yt-dlp` asks for a newer Deno now and then, so an old one is replaced at the next start.
+const DENO_REFRESH: Duration = Duration::from_hours(24 * 30);
+/// Deno's archive is about 45 MB; one several times that is not Deno.
+const MAX_DENO_BYTES: u64 = 200 * 1024 * 1024;
 /// What `pip` is asked for. The extras are what the standalone build of yt-dlp
 /// bundles, so that both behave the same on the sites.
 ///
@@ -70,6 +83,9 @@ pub struct Settings {
     /// Whether a post `TikTok` blocks in the bot's region may be fetched
     /// through [`THIRD_PARTY_API`], which then gets to see the link.
     pub third_party_fallback: bool,
+    /// A proxy to fetch songs through, as `yt-dlp --proxy` takes it. `YouTube`
+    /// turns away many servers, which then need a way around.
+    pub music_proxy: Option<String>,
 }
 
 pub struct Downloader {
@@ -81,6 +97,10 @@ pub struct Downloader {
     ffmpeg: Option<PathBuf>,
     /// `None` if it could not be installed; photos are then unavailable.
     gallery_dl: Option<PathBuf>,
+    /// The JavaScript runtime for `yt-dlp`. Installed only along with a
+    /// cookies file: a logged-in session is given puzzles by `YouTube` that
+    /// an anonymous one is spared.
+    deno: Option<PathBuf>,
     /// `None` if the machine has no usable Python.
     venv: Option<Venv>,
     settings: Settings,
@@ -107,6 +127,20 @@ pub struct MediaFile {
     pub duration: Option<u32>,
 }
 
+/// A song fetched as audio. The files are deleted when this value is dropped.
+pub struct Track {
+    /// An M4A file, which Telegram plays in its music player.
+    pub path: PathBuf,
+    /// The cover as a small square JPEG, when the site had one.
+    pub cover: Option<PathBuf>,
+    pub title: String,
+    /// Empty when the site names no artist.
+    pub artist: String,
+    /// In seconds.
+    pub duration: Option<u32>,
+    _dir: TempDir,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
     Photo,
@@ -122,6 +156,8 @@ pub enum DownloadError {
     RegionBlocked,
     #[error("the site shows this post only to logged-in users")]
     LoginRequired,
+    #[error("the site takes the bot's server for a robot and turns it away")]
+    Refused,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -131,6 +167,8 @@ pub enum DownloadError {
 enum Problem {
     RegionBlocked,
     LoginRequired,
+    /// The site wants proof that it is not talking to a robot.
+    Refused,
     /// A network hiccup: worth another try.
     Transient,
     Other,
@@ -141,6 +179,18 @@ enum Problem {
 struct Info {
     width: Option<f64>,
     height: Option<f64>,
+    duration: Option<f64>,
+}
+
+/// The fields of `yt-dlp --print-json` that describe a song.
+#[derive(Deserialize, Default)]
+struct SongInfo {
+    /// The name of the song, where the site knows it is one.
+    track: Option<String>,
+    /// The name of the video, which every result has.
+    title: Option<String>,
+    artist: Option<String>,
+    uploader: Option<String>,
     duration: Option<f64>,
 }
 
@@ -228,6 +278,18 @@ impl Downloader {
             .build()
             .context("cannot set up the HTTP client")?;
 
+        let deno = if settings.cookies.is_some() {
+            match install_deno(libs_dir, venv.as_ref(), &http).await {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    warn!("cannot install Deno, songs may fail to download: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         info!(
             "downloads are ready, up to {} at once",
             settings.max_downloads
@@ -237,6 +299,7 @@ impl Downloader {
             yt_dlp_is_standalone,
             ffmpeg,
             gallery_dl,
+            deno,
             venv,
             slots: Semaphore::new(settings.max_downloads as usize),
             settings,
@@ -382,6 +445,183 @@ impl Downloader {
             url.to_string(),
         ]);
         arguments
+    }
+
+    /// A downloader whose tools are missing, for tests: whatever it is asked
+    /// to fetch fails.
+    #[cfg(test)]
+    pub fn without_tools(work_dir: PathBuf) -> Self {
+        Self {
+            yt_dlp: work_dir.join("no-yt-dlp-here"),
+            yt_dlp_is_standalone: false,
+            ffmpeg: None,
+            gallery_dl: None,
+            deno: None,
+            venv: None,
+            settings: Settings {
+                libs_dir: work_dir.clone(),
+                work_dir,
+                cookies: None,
+                max_downloads: 1,
+                third_party_fallback: false,
+                music_proxy: None,
+            },
+            http: reqwest::Client::new(),
+            slots: Semaphore::new(1),
+        }
+    }
+
+    /// Downloads the song `id` of the catalog as audio, with its cover, for
+    /// Telegram's music player. The id must have passed [`music::is_song_id`].
+    pub async fn song(&self, id: &str) -> Result<Track, DownloadError> {
+        let _slot = self
+            .slots
+            .acquire()
+            .await
+            .context("the downloader is shut down")?;
+
+        let mut attempt = 1;
+        loop {
+            let error = match self.song_once(id).await {
+                Err(DownloadError::Failed(error)) => error,
+                outcome => return outcome,
+            };
+            match Problem::of(&error) {
+                Problem::Refused => {
+                    warn!(id, "the site turned the download away: {error:#}");
+                    return Err(DownloadError::Refused);
+                }
+                Problem::RegionBlocked => return Err(DownloadError::RegionBlocked),
+                Problem::LoginRequired => return Err(DownloadError::LoginRequired),
+                Problem::Transient if attempt < ATTEMPTS => {
+                    warn!(id, attempt, "download failed, trying again: {error:#}");
+                    attempt += 1;
+                }
+                _ => return Err(DownloadError::Failed(error)),
+            }
+        }
+    }
+
+    async fn song_once(&self, id: &str) -> Result<Track, DownloadError> {
+        let dir = self.new_dir()?;
+        let output = run(
+            &self.yt_dlp,
+            self.song_arguments(id, dir.path()),
+            DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+
+        // Yt-dlp skips a file it knows to be too large and still exits cleanly.
+        let path = dir.path().join("audio.m4a");
+        let bytes = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => metadata.len(),
+            Err(_) => return Err(DownloadError::TooLarge),
+        };
+        if bytes > MAX_BYTES {
+            return Err(DownloadError::TooLarge);
+        }
+
+        let info: SongInfo = output
+            .lines()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .unwrap_or_default();
+        let duration = info.duration.and_then(whole);
+        let (title, artist) = info.names();
+        // Whoever saves the song from the chat gets a file with a name that says what it is.
+        let named = dir.path().join(song_file_name(&title, &artist));
+        let path = match tokio::fs::rename(&path, &named).await {
+            Ok(()) => named,
+            Err(_) => path,
+        };
+        let cover = dir.path().join("audio.jpg");
+        let has_cover = tokio::fs::metadata(&cover)
+            .await
+            .is_ok_and(|metadata| metadata.len() > 0 && metadata.len() <= MAX_COVER_BYTES);
+        Ok(Track {
+            path,
+            cover: has_cover.then_some(cover),
+            title,
+            artist,
+            duration,
+            _dir: dir,
+        })
+    }
+
+    fn song_arguments(&self, id: &str, dir: &Path) -> Vec<String> {
+        let mut arguments: Vec<String> = [
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "--print-json",
+            "--socket-timeout",
+            "15",
+            "--max-filesize",
+            "50M",
+            // The site's own AAC goes into the file as it is: nothing is
+            // encoded again, which a small server would feel.
+            "--format",
+            "bestaudio[ext=m4a]/bestaudio/best",
+            "--extract-audio",
+            "--audio-format",
+            "m4a",
+            "--embed-metadata",
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
+        ]
+        .map(String::from)
+        .into();
+
+        // A song's picture is its square cover in the middle of a wide frame.
+        arguments.extend([
+            "--postprocessor-args".into(),
+            format!(
+                "ThumbnailsConvertor+ffmpeg_o:-vf crop=ih:ih,scale={COVER_SIDE}:{COVER_SIDE} -q:v 4"
+            ),
+        ]);
+        if let Some(ffmpeg) = &self.ffmpeg {
+            arguments.extend(["--ffmpeg-location".into(), path_string(ffmpeg)]);
+        }
+        if let Some(cookies) = &self.settings.cookies {
+            arguments.extend(["--cookies".into(), path_string(cookies)]);
+        }
+        if let Some(proxy) = &self.settings.music_proxy {
+            arguments.extend(["--proxy".into(), proxy.clone()]);
+        }
+        if let Some(deno) = &self.deno {
+            arguments.extend([
+                "--js-runtimes".into(),
+                format!("deno:{}", path_string(deno)),
+            ]);
+        }
+        arguments.extend([
+            "--output".into(),
+            path_string(&dir.join("audio.%(ext)s")),
+            // Everything after `--` is an address, never an option.
+            "--".into(),
+            music::song_url(id),
+        ]);
+        arguments
+    }
+
+    /// Lists the songs that match `query` with `yt-dlp`: slower than the
+    /// catalog's own search and without artists or lengths, but it keeps
+    /// working when the site changes, since the tool is updated daily.
+    pub async fn find_songs(&self, query: &str) -> Result<Vec<Song>> {
+        let arguments = [
+            "--flat-playlist".to_owned(),
+            "--playlist-end".to_owned(),
+            music::MAX_SONGS.to_string(),
+            "--no-warnings".to_owned(),
+            "--socket-timeout".to_owned(),
+            "15".to_owned(),
+            "--print".to_owned(),
+            "%(id)s\t%(title)s".to_owned(),
+            "--".to_owned(),
+            music::search_url(query)?,
+        ];
+        let output = run(&self.yt_dlp, arguments, SEARCH_TIMEOUT).await?;
+        Ok(listed_songs(&output))
     }
 
     /// Downloads the photos of a post with `gallery-dl`.
@@ -580,6 +820,83 @@ impl MediaFile {
     }
 }
 
+impl SongInfo {
+    /// The title and the artist to show. A video that is not a catalog song
+    /// has neither a track nor an artist: its own name then says it all, and
+    /// the uploader is not passed off as the artist.
+    fn names(self) -> (String, String) {
+        let clean = |text: Option<String>| {
+            text.map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        };
+        let artist = clean(self.artist);
+        match clean(self.track) {
+            Some(track) => {
+                let artist = artist.or_else(|| clean(self.uploader));
+                (track, artist.unwrap_or_default())
+            }
+            None => (
+                clean(self.title).unwrap_or_else(|| "Audio".to_owned()),
+                artist.unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+/// The name of the file a song is sent as: "Artist - Title.m4a", without
+/// the characters a file system would refuse and of a length any accepts.
+fn song_file_name(title: &str, artist: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    const FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+    let name = if artist.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{artist} - {title}")
+    };
+    let clean: String = name
+        .chars()
+        .map(|letter| {
+            if FORBIDDEN.contains(&letter) || letter.is_control() {
+                ' '
+            } else {
+                letter
+            }
+        })
+        .collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    let short: String = words.join(" ").chars().take(MAX_CHARS).collect();
+    let short = short.trim().trim_matches('.').trim();
+    if short.is_empty() {
+        "audio.m4a".to_owned()
+    } else {
+        format!("{short}.m4a")
+    }
+}
+
+/// Reads what `find_songs` asks `yt-dlp` to print: an id, a tab and a title per line.
+fn listed_songs(output: &str) -> Vec<Song> {
+    let mut songs: Vec<Song> = Vec::new();
+    for line in output.lines() {
+        let Some((id, title)) = line.split_once('\t') else {
+            continue;
+        };
+        let (id, title) = (id.trim(), title.trim());
+        let known = songs.iter().any(|song| song.id == id);
+        if !music::is_song_id(id) || title.is_empty() || title == "NA" || known {
+            continue;
+        }
+        songs.push(Song {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artist: String::new(),
+            duration: None,
+        });
+    }
+    songs.truncate(music::MAX_SONGS);
+    songs
+}
+
 impl FileKind {
     fn of(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -606,7 +923,10 @@ impl Problem {
 
     fn of_message(message: &str) -> Self {
         const REGION_BLOCKED: [&str; 2] = ["status code 10231", "region locked"];
-        const LOGIN_REQUIRED: [&str; 5] = [
+        // Both kinds of apostrophe: the site writes the curly one.
+        const REFUSED: [&str; 2] = ["you’re not a bot", "you're not a bot"];
+        const LOGIN_REQUIRED: [&str; 6] = [
+            "confirm your age",
             "401 unauthorized",
             "login required",
             "requiring login",
@@ -627,6 +947,8 @@ impl Problem {
         let says = |markers: &[&str]| markers.iter().any(|marker| message.contains(marker));
         if says(&REGION_BLOCKED) {
             Self::RegionBlocked
+        } else if says(&REFUSED) {
+            Self::Refused
         } else if says(&LOGIN_REQUIRED) {
             Self::LoginRequired
         } else if says(&TRANSIENT) {
@@ -710,6 +1032,100 @@ async fn yt_dlp_package(venv: Option<&Venv>) -> Result<PathBuf> {
         "the yt-dlp package needs Python {major}.{minor} or newer"
     );
     venv.tool("yt-dlp", YT_DLP_PACKAGE).await
+}
+
+/// The archive of Deno for this machine, if Deno is built for it.
+fn deno_archive() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("deno-x86_64-unknown-linux-gnu.zip"),
+        ("linux", "aarch64") => Some("deno-aarch64-unknown-linux-gnu.zip"),
+        ("windows", "x86_64") => Some("deno-x86_64-pc-windows-msvc.zip"),
+        ("macos", "x86_64") => Some("deno-x86_64-apple-darwin.zip"),
+        ("macos", "aarch64") => Some("deno-aarch64-apple-darwin.zip"),
+        _ => None,
+    }
+}
+
+/// The path of Deno under `libs_dir`, downloading it when it is missing or
+/// old. An old one still serves when a newer cannot be had.
+async fn install_deno(
+    libs_dir: &Path,
+    venv: Option<&Venv>,
+    http: &reqwest::Client,
+) -> Result<PathBuf> {
+    let path = libs_dir.join(yt_dlp::utils::find_executable("deno"));
+    let age = tokio::fs::metadata(&path)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .map(elapsed_since);
+    if age.as_ref().is_ok_and(|age| *age < DENO_REFRESH) {
+        return Ok(path);
+    }
+
+    info!("installing Deno into {}", libs_dir.display());
+    match download_deno(libs_dir, &path, venv, http).await {
+        Ok(()) => Ok(path),
+        Err(error) if age.is_ok() => {
+            warn!("keeping the old Deno, a newer one did not install: {error:#}");
+            Ok(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn download_deno(
+    libs_dir: &Path,
+    path: &Path,
+    venv: Option<&Venv>,
+    http: &reqwest::Client,
+) -> Result<()> {
+    let archive = deno_archive().context("Deno is not built for this machine")?;
+    // Python unpacks the archive: it is there anyway, and spares the bot a library.
+    let venv = venv.context("unpacking Deno takes the Python environment")?;
+
+    let zip = libs_dir.join("deno.zip");
+    let downloaded = async {
+        let mut response = http
+            .get(format!("{DENO_RELEASES}/{archive}"))
+            .timeout(INSTALL_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut file = tokio::fs::File::create(&zip).await?;
+        let mut written = 0;
+        while let Some(chunk) = response.chunk().await? {
+            written += chunk.len() as u64;
+            ensure!(written <= MAX_DENO_BYTES, "the archive is too large");
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        anyhow::Ok(())
+    };
+    let unpacked = match downloaded.await {
+        Ok(()) => {
+            let arguments = [
+                "-m".to_owned(),
+                "zipfile".to_owned(),
+                "-e".to_owned(),
+                path_string(&zip),
+                path_string(libs_dir),
+            ];
+            run(venv.python(), arguments, INSTALL_TIMEOUT)
+                .await
+                .map(drop)
+        }
+        Err(error) => Err(error.context("cannot download Deno")),
+    };
+    let _ = tokio::fs::remove_file(&zip).await;
+    unpacked?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+    ensure!(path.exists(), "the archive had no {}", path.display());
+    Ok(())
 }
 
 /// How many downloads to run at once unless the settings say otherwise: one
@@ -835,8 +1251,9 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        FileKind, Info, MAX_CONCURRENCY, Problem, ThirdPartyReply, clear_leftovers,
-        default_concurrency, largest_file, media_files, whole,
+        Downloader, FileKind, Info, MAX_CONCURRENCY, Problem, SongInfo, ThirdPartyReply,
+        clear_leftovers, default_concurrency, largest_file, listed_songs, media_files,
+        song_file_name, whole,
     };
 
     #[test]
@@ -887,9 +1304,132 @@ mod tests {
             problem("ERROR: [TikTok] 1: You do not have permission to view this post. Log into"),
             Problem::LoginRequired
         );
+        assert_eq!(
+            problem("ERROR: [youtube] uiK5NT9yQBQ: Sign in to confirm you’re not a bot. Use"),
+            Problem::Refused
+        );
+        assert_eq!(
+            problem("ERROR: [youtube] x: Sign in to confirm you're not a bot. This helps"),
+            Problem::Refused
+        );
+        assert_eq!(
+            problem("ERROR: [youtube] x: Sign in to confirm your age. This video may be"),
+            Problem::LoginRequired
+        );
         assert_eq!(problem("ERROR: Unsupported URL: https://…"), Problem::Other);
         assert_eq!(problem("There is no video in this post"), Problem::Other);
         assert_eq!(problem("HTTP Error 404: Not Found"), Problem::Other);
+    }
+
+    #[test]
+    fn a_song_is_named_by_its_track_and_artist() {
+        let info: SongInfo = serde_json::from_str(
+            r#"{"id":"uiK5NT9yQBQ","title":"The Dead Dance","track":"The Dead Dance",
+                "artist":"Lady Gaga","uploader":"Lady Gaga","duration":229,"ext":"m4a"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.duration.and_then(whole), Some(229));
+        assert_eq!(
+            info.names(),
+            ("The Dead Dance".to_owned(), "Lady Gaga".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_track_without_an_artist_takes_the_uploader() {
+        let info: SongInfo =
+            serde_json::from_str(r#"{"title":"Obijmy (Live)","track":"Обійми","uploader":"OE"}"#)
+                .unwrap();
+        assert_eq!(info.names(), ("Обійми".to_owned(), "OE".to_owned()));
+    }
+
+    #[test]
+    fn a_video_that_is_not_a_song_keeps_its_own_name() {
+        let info: SongInfo = serde_json::from_str(
+            r#"{"title":"Artist - Song (Official Video)","uploader":"SomeVEVO","artist":" "}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            info.names(),
+            ("Artist - Song (Official Video)".to_owned(), String::new())
+        );
+
+        assert_eq!(
+            SongInfo::default().names(),
+            ("Audio".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn a_song_is_asked_for_by_its_address_with_the_ways_around_a_block() {
+        let dir = Path::new("work");
+        let mut downloader = Downloader::without_tools(dir.to_owned());
+
+        let plain = downloader.song_arguments("uiK5NT9yQBQ", dir);
+        let tail = &plain[plain.len() - 2..];
+        assert_eq!(
+            tail,
+            ["--", "https://music.youtube.com/watch?v=uiK5NT9yQBQ"]
+        );
+        for absent in ["--proxy", "--cookies", "--js-runtimes"] {
+            assert!(!plain.iter().any(|argument| argument == absent), "{absent}");
+        }
+
+        downloader.settings.music_proxy = Some("socks5://127.0.0.1:1080".to_owned());
+        downloader.settings.cookies = Some("cookies.txt".into());
+        downloader.deno = Some("libs/deno".into());
+        let arguments = downloader.song_arguments("uiK5NT9yQBQ", dir);
+        let follows = |option: &str| {
+            let at = arguments.iter().position(|argument| argument == option);
+            at.map(|at| arguments[at + 1].as_str())
+        };
+        assert_eq!(follows("--proxy"), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(follows("--cookies"), Some("cookies.txt"));
+        assert_eq!(follows("--js-runtimes"), Some("deno:libs/deno"));
+        assert_eq!(arguments[arguments.len() - 2], "--");
+    }
+
+    #[test]
+    fn a_song_file_is_named_after_the_song() {
+        assert_eq!(
+            song_file_name("The Dead Dance", "Lady Gaga"),
+            "Lady Gaga - The Dead Dance.m4a"
+        );
+        assert_eq!(song_file_name("Обійми", ""), "Обійми.m4a");
+        assert_eq!(
+            song_file_name("What?  <Live> 1/2: \"A|B\"\n*", "AC/DC"),
+            "AC DC - What Live 1 2 A B.m4a"
+        );
+        assert_eq!(song_file_name("..", ""), "audio.m4a");
+        assert_eq!(song_file_name("???", ""), "audio.m4a");
+
+        let long = song_file_name(&"я".repeat(300), "Хтось");
+        assert_eq!(long.chars().count(), 80 + ".m4a".len());
+    }
+
+    #[test]
+    fn songs_listed_by_yt_dlp_are_read() {
+        let output = "uiK5NT9yQBQ\tThe Dead Dance\n\
+                      gvLosCvGwic\t Dead Dance \n\
+                      uiK5NT9yQBQ\tThe Dead Dance\n\
+                      not-an-id\tSomething\n\
+                      0JSQKNgS_Eo\tNA\n\
+                      a line without a tab\n";
+
+        let songs = listed_songs(output);
+
+        let listed: Vec<(&str, &str)> = songs
+            .iter()
+            .map(|song| (song.id.as_str(), song.title.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("uiK5NT9yQBQ", "The Dead Dance"),
+                ("gvLosCvGwic", "Dead Dance")
+            ]
+        );
+        assert!(songs.iter().all(|song| song.artist.is_empty()));
     }
 
     #[test]

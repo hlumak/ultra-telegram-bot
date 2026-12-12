@@ -14,6 +14,8 @@ pub enum Command {
     },
     SetTagMessage,
     Download,
+    /// `/music <name>`: find a song and send it as audio.
+    Music,
     /// `/leave_join_random`: step out of the games of chance, or back in.
     ToggleGames,
     /// `/q`: make a quote sticker.
@@ -27,12 +29,13 @@ pub enum Command {
 }
 
 /// The commands shown in Telegram's `/` menu, with their descriptions.
-const MENU: [(&str, &str); 10] = [
+const MENU: [(&str, &str); 11] = [
     ("tag_all", "Тегнути всіх учасників групи"),
     ("tag_all_without_msg", "Тегнути всіх без повідомлення"),
     ("set_tag_msg", "Змінити повідомлення для тегування"),
     ("rmkb", "Прибрати клавіатуру іншого бота"),
     ("dl", "Завантажити відео чи фото за посиланням"),
+    ("music", "Знайти пісню за назвою й надіслати її"),
     ("q", "Зробити стікер-цитату з повідомлення"),
     ("qs", "Додати стікер-цитату до паку групи"),
     ("qd", "Прибрати стікер з паку групи"),
@@ -64,6 +67,7 @@ impl Command {
             }),
             "set_tag_msg" => Some(Self::SetTagMessage),
             "dl" => Some(Self::Download),
+            "music" => Some(Self::Music),
             "leave_join_random" => Some(Self::ToggleGames),
             "q" => Some(Self::Quote),
             "qs" => Some(Self::SaveQuote),
@@ -123,6 +127,10 @@ mod tests {
         assert_eq!(
             Command::parse("/dl https://vm.tiktok.com/x", BOT),
             Some(Command::Download)
+        );
+        assert_eq!(
+            Command::parse("/music lady gaga the dead dance", BOT),
+            Some(Command::Music)
         );
         assert_eq!(
             Command::parse("/leave_join_random", BOT),

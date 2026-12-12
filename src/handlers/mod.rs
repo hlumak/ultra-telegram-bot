@@ -7,6 +7,7 @@ pub mod admin_screens;
 pub mod convert;
 pub mod download;
 pub mod keyboard;
+pub mod music;
 pub mod quote;
 pub mod random;
 pub mod tag;

@@ -1,5 +1,6 @@
 //! A multitool Telegram bot for group chats: tags everyone, removes stray reply
 //! keyboards, turns `TikTok`, Instagram and Pinterest links into videos and photos,
+//! finds songs by name and sends them as audio,
 //! converts the money mentioned in a chat, and is built to have more tools added under `handlers/`.
 
 mod app;
@@ -12,6 +13,7 @@ mod media_links;
 mod members;
 mod mentions;
 mod money;
+mod music;
 mod quote;
 mod rates;
 mod store;
@@ -122,6 +124,7 @@ async fn start(config: &Config) -> Result<App> {
             .max_downloads
             .unwrap_or_else(downloader::default_concurrency),
         third_party_fallback: config.third_party_fallback,
+        music_proxy: config.music_proxy.clone(),
     };
     let downloader = match Downloader::install(settings).await {
         Ok(downloader) => Some(downloader),

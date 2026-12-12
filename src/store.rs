@@ -23,6 +23,11 @@ const SCHEMA: &str = "
         user_id INTEGER NOT NULL,
         PRIMARY KEY (chat_id, user_id)
     );
+    CREATE TABLE IF NOT EXISTS songs (
+        id       TEXT    PRIMARY KEY,
+        file_id  TEXT    NOT NULL,
+        saved_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
     CREATE TABLE IF NOT EXISTS access (
         chat_id    INTEGER PRIMARY KEY,
         title      TEXT    NOT NULL DEFAULT '',
@@ -241,6 +246,42 @@ impl Store {
     }
 }
 
+/// The songs the bot has sent before: Telegram keeps the files, so a song
+/// asked for again is sent by its file id, without downloading it anew.
+impl Store {
+    /// Telegram's id of the audio file of the song, if the bot ever sent it.
+    pub async fn song_file(&self, id: &str) -> Result<Option<String>> {
+        let mut rows = self
+            .connection
+            .query("SELECT file_id FROM songs WHERE id = ?1", params![id])
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(row.get(0)?))
+    }
+
+    pub async fn set_song_file(&self, id: &str, file_id: &str) -> Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO songs (id, file_id) VALUES (?1, ?2)
+                 ON CONFLICT (id) DO UPDATE
+                 SET file_id = excluded.file_id, saved_at = unixepoch()",
+                params![id, file_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets the file of the song: Telegram no longer takes its id.
+    pub async fn forget_song_file(&self, id: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM songs WHERE id = ?1", params![id])
+            .await?;
+        Ok(())
+    }
+}
+
 /// The access list: who may use the bot.
 impl Store {
     /// Where the chat stands, or `None` if it never asked.
@@ -353,6 +394,23 @@ mod tests {
             text: text.to_owned(),
             entities: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn the_file_of_a_song_is_kept_replaced_and_forgotten() {
+        let store = Store::open(":memory:").await.unwrap();
+        assert_eq!(store.song_file("uiK5NT9yQBQ").await.unwrap(), None);
+
+        store.set_song_file("uiK5NT9yQBQ", "one").await.unwrap();
+        store.set_song_file("gvLosCvGwic", "other").await.unwrap();
+        store.set_song_file("uiK5NT9yQBQ", "two").await.unwrap();
+        let kept = store.song_file("uiK5NT9yQBQ").await.unwrap();
+        assert_eq!(kept.as_deref(), Some("two"));
+
+        store.forget_song_file("uiK5NT9yQBQ").await.unwrap();
+        assert_eq!(store.song_file("uiK5NT9yQBQ").await.unwrap(), None);
+        let other = store.song_file("gvLosCvGwic").await.unwrap();
+        assert_eq!(other.as_deref(), Some("other"));
     }
 
     #[tokio::test]

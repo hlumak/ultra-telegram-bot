@@ -7,6 +7,7 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 /set_tag_msg — змінити повідомлення для тегування\n\
 /rmkb — прибрати клавіатуру, яку залишив інший бот\n\
 /dl — завантажити відео чи фото з TikTok, Instagram або Pinterest\n\
+/music — знайти пісню за назвою й надіслати її сюди\n\
 /q — зробити стікер-цитату з повідомлення (у відповідь на нього); \
 /q 3 — разом із двома наступними\n\
 /qs, /qd — додати стікер-цитату до паку групи або прибрати з нього\n\n\
@@ -48,6 +49,29 @@ pub const LOGIN_REQUIRED: &str =
 pub const DOWNLOAD_USAGE: &str = "Додайте посилання на допис із TikTok, Instagram або Pinterest: \
     /dl https://vm.tiktok.com/…";
 pub const DOWNLOADS_UNAVAILABLE: &str = "Завантаження зараз недоступне.";
+
+pub const MUSIC_USAGE: &str =
+    "Напишіть після команди назву пісні чи виконавця: /music lady gaga the dead dance";
+/// `{query}` is what was searched for.
+pub const MUSIC_PICK: &str = "🎵 «{query}» — оберіть пісню:";
+/// `{query}` is what was searched for.
+pub const MUSIC_NOT_FOUND: &str = "За запитом «{query}» нічого не знайшлося 😔";
+pub const MUSIC_SEARCH_FAILED: &str = "Пошук музики зараз не працює. Спробуйте пізніше.";
+pub const MUSIC_CLOSE_BUTTON: &str = "✖ Закрити";
+/// `{song}` is the song that was picked.
+pub const MUSIC_LOADING: &str = "⏳ Завантажую: {song}";
+pub const MUSIC_ALREADY_LOADING: &str = "Уже завантажую, зачекайте трохи…";
+pub const MUSIC_LIST_EXPIRED: &str = "Цей список застарів. Надішліть /music ще раз.";
+/// `{song}` is the song that was picked.
+pub const MUSIC_FAILED: &str = "Не вдалося завантажити: {song} 😔";
+/// `{song}` is the song that was picked.
+pub const MUSIC_TOO_LARGE: &str = "Файл завеликий: {song}. Telegram приймає від ботів до 50 МБ.";
+/// `{song}` is the song that was picked.
+pub const MUSIC_REFUSED: &str =
+    "Джерело музики зараз відмовляє серверу бота 🚧 Не вдалося завантажити: {song}";
+/// `{song}` is the song that was picked.
+pub const MUSIC_LOCKED: &str =
+    "Цю пісню джерело не віддає без входу в акаунт або в регіоні бота 🔒 {song}";
 
 pub const REMOVE_BUTTON: &str = "🗑 Видалити";
 pub const CANNOT_REMOVE: &str = "Це повідомлення вже не вдасться прибрати.";
