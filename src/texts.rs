@@ -107,6 +107,8 @@ pub const QUOTED_AUDIO: &str = "🎵 Аудіо";
 pub const QUOTED_DOCUMENT: &str = "📎 Файл";
 pub const QUOTED_POLL: &str = "📊 Опитування";
 pub const QUOTED_OTHER: &str = "…";
+/// The units a file is measured in, each 1024 of the one before.
+pub const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
 
 pub const SAVE_USAGE: &str = "Надішліть /qs у відповідь на стікер-цитату, яку я зробив. \
 Можна обрати емодзі: /qs 💜";

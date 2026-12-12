@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::app::App;
 use crate::handlers::download::text_of;
-use crate::quote::{self, Author, Quote, Status};
+use crate::quote::{self, Author, Content, Quote, Status};
 use crate::store::Pack;
 use crate::telegram::{Target, is_group, reply_html, reply_text, reply_to};
 use crate::texts;
@@ -242,7 +242,7 @@ async fn with_photos(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
                 tag: said.tag,
                 status,
             },
-            text: said.text,
+            content: Content::Text(said.text),
         });
     }
     quotes
