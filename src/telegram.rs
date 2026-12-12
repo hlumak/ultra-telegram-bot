@@ -196,6 +196,21 @@ pub async fn reply_text(bot: &Bot, message: &Message, text: &str) -> Result<(), 
     bot.send_message(&params).await.map(drop)
 }
 
+/// Sends `text` as a reply to `message`, exactly as written and without a
+/// link preview, and returns the id of the message sent.
+pub async fn reply_plain(bot: &Bot, message: &Message, text: &str) -> Result<i32, Error> {
+    let target = Target::of(message);
+    let params = SendMessageParams::builder()
+        .chat_id(target.chat_id)
+        .maybe_message_thread_id(target.thread_id)
+        .text(text)
+        .link_preview_options(LinkPreviewOptions::builder().is_disabled(true).build())
+        .reply_parameters(reply_to(message))
+        .build();
+    let sent = bot.send_message(&params).await?;
+    Ok(sent.result.message_id)
+}
+
 /// Sends `html` as a reply to `message`, with Telegram's HTML formatting.
 pub async fn reply_html(bot: &Bot, message: &Message, html: &str) -> Result<(), Error> {
     let target = Target::of(message);

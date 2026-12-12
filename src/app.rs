@@ -14,8 +14,9 @@ use crate::games;
 use crate::handlers::access::Press;
 use crate::handlers::admin_screens::Tap;
 use crate::handlers::{
-    about, access, admin, convert, download, keyboard, music, quote, random, tag,
+    about, access, admin, convert, download, keyboard, music, quote, random, tag, talk,
 };
+use crate::llm::Llm;
 use crate::media_links;
 use crate::members::Members;
 use crate::money;
@@ -23,6 +24,7 @@ use crate::music::{Catalog, YOUTUBE_MUSIC};
 use crate::rates::Rates;
 use crate::store::Store;
 use crate::telegram::{Bot, is_group, is_private};
+use crate::trokhym::Memory;
 
 pub struct App {
     pub bot: Bot,
@@ -38,12 +40,21 @@ pub struct App {
     pub catalog: Catalog,
     /// The owner, who decides who may use the bot. `None` leaves it open to everyone.
     pub admin_id: Option<u64>,
+    /// Трохим, who talks in the groups. `None` when no model is configured for him.
+    pub talk: Option<Talk>,
     /// Users who ran `/set_tag_msg` in a group and now owe the bot a private
     /// message with the new content: user id → group chat id.
     pending_tag_setups: Mutex<HashMap<u64, i64>>,
     /// The lists of songs one of which is being fetched right now, each by
     /// its chat and message id: a second press on such a list waits its turn.
     songs_loading: Mutex<HashSet<(i64, i32)>>,
+}
+
+/// What Трохим talks with: the model that speaks for him and what he
+/// remembers of the chats.
+pub struct Talk {
+    pub llm: Llm,
+    pub memory: Memory,
 }
 
 /// Holds a list of songs while one of them is fetched, and lets go of it
@@ -80,6 +91,7 @@ impl App {
             rates,
             catalog,
             admin_id: None,
+            talk: None,
             pending_tag_setups: Mutex::default(),
             songs_loading: Mutex::default(),
         }
@@ -89,6 +101,16 @@ impl App {
     #[must_use]
     pub fn owned_by(mut self, admin_id: Option<u64>) -> Self {
         self.admin_id = admin_id;
+        self
+    }
+
+    /// Puts Трохим in the bot, speaking through `llm`; without one he stays out.
+    #[must_use]
+    pub fn talking_through(mut self, llm: Option<Llm>) -> Self {
+        self.talk = llm.map(|llm| Talk {
+            llm,
+            memory: Memory::default(),
+        });
         self
     }
 
@@ -191,9 +213,9 @@ impl App {
         }
     }
 
-    /// A message that is not a command: a game of chance, money to convert,
-    /// a video link to fetch, or (privately) the content a user owes after
-    /// `/set_tag_msg`.
+    /// A message that is not a command: a game of chance, something said to
+    /// Трохим, money to convert, a video link to fetch, or (privately) the
+    /// content a user owes after `/set_tag_msg`.
     async fn route_plain(&self, message: &Message) -> Result<()> {
         let text = download::text_of(message);
         let owes_tag_message = message
@@ -209,6 +231,15 @@ impl App {
             return random::play(self, message, game).await;
         }
 
+        // Трохим takes seconds to answer: the money and the links do not wait for him.
+        let (handled, ()) = tokio::join!(
+            self.route_money_and_links(message, text),
+            talk::hear(self, message)
+        );
+        handled
+    }
+
+    async fn route_money_and_links(&self, message: &Message, text: &str) -> Result<()> {
         let amounts = money::find(text);
         let links = media_links::find(text);
         if !amounts.is_empty() {
@@ -261,7 +292,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::testing::{
-        NOTHING, RATES, SENT, app, body, group_message, method, private_message, serve,
+        ANSWER, NOTHING, RATES, SENT, app, app_that_talks, body, group_message, method,
+        private_message, serve,
     };
     use crate::texts;
 
@@ -307,6 +339,23 @@ mod tests {
         assert_eq!(body(&requests[0])["text"], texts::TAG_MESSAGE_UPDATED);
         assert_eq!(rates.requests(), NOTHING);
         assert!(app.store.tag_message(-100).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn money_next_to_his_name_is_still_converted() {
+        let telegram = serve(vec![SENT, SENT]).await;
+        let rates = serve(vec![(200, RATES)]).await;
+        let llm = serve(vec![ANSWER]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+
+        app.handle(group_message("Трохиме, позич 100 грн")).await;
+
+        let texts: Vec<String> = (telegram.requests().iter())
+            .map(|request| body(request)["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts.iter().any(|text| text == "Шо треба?"), "{texts:?}");
+        assert!(texts.iter().any(|text| text.starts_with("🇺🇦")), "{texts:?}");
     }
 
     #[tokio::test]

@@ -42,6 +42,7 @@ use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
 use crate::handlers::admin;
+use crate::llm::Llm;
 use crate::members::Members;
 use crate::rates::Rates;
 use crate::store::Store;
@@ -151,6 +152,20 @@ async fn start(config: &Config) -> Result<App> {
         warn!("ADMIN_ID is not set: the bot is open to everyone");
     }
 
+    let llm = config.llm.as_ref().map(|llm| {
+        Llm::new(
+            bot.http(),
+            llm.api_url.clone(),
+            llm.api_key.clone(),
+            llm.model.clone(),
+        )
+    });
+    if let Some(llm) = &llm {
+        info!("Трохим talks through {}", llm.model());
+    } else {
+        info!("LLM_API_KEY is not set: Трохим is switched off");
+    }
+
     Ok(App::new(
         bot,
         me.id,
@@ -160,7 +175,8 @@ async fn start(config: &Config) -> Result<App> {
         downloader,
         rates,
     )
-    .owned_by(config.admin_id))
+    .owned_by(config.admin_id)
+    .talking_through(llm))
 }
 
 /// Long-polls for messages and button presses and handles each one in its own task, until a

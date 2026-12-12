@@ -11,3 +11,4 @@ pub mod music;
 pub mod quote;
 pub mod random;
 pub mod tag;
+pub mod talk;

@@ -37,6 +37,11 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   - `!хто з'їв торт`: picks a member of the chat
   - `!сватаємо`, `!шиперимо`: picks two members
   - `!відповідь йти на пари?`: yes or no
+- **Трохим**, a character who talks in the group: call him by name ("Трохиме, шо
+  думаєш?"), answer one of his answers or mention the bot, and he says what he thinks
+  - Sharp-tongued, swears, helps when asked and loses patience with silly questions
+  - Follows the conversation: he sees the last 30 messages of the chat
+  - Off unless `LLM_API_KEY` is set
 - **Keyboard removal**: clears a reply keyboard stuck in the chat
 - Works in groups, supergroups and forum topics
 
@@ -103,9 +108,33 @@ updated daily. Nothing is installed system-wide.
 | `COOKIES_FILE` | no | A `cookies.txt` of a logged-in browser session; Instagram photo posts need one, and so may `/music` on a server |
 | `THIRD_PARTY_FALLBACK` | no | Set to `1` to fetch TikTok posts blocked in the bot's region through tikwm.com, which then sees the links |
 | `MUSIC_PROXY` | no | A proxy to fetch songs through, such as `socks5://127.0.0.1:1080`; see "Music on a server" |
+| `LLM_API_KEY` | for Трохим | An Anthropic API key; see "Трохим" |
+| `LLM_MODEL` | no | The model that speaks for Трохим (default `claude-haiku-5-5`) |
+| `LLM_API_URL` | no | Address of the model's API, if not Anthropic's own |
 | `BOT_API_URL` | no | Address of a self-hosted Bot API server to use instead of Telegram's |
 
 `.env`, `data/` and `libs/` are git-ignored: the token never goes into the repository.
+
+## Трохим
+
+Set `LLM_API_KEY` to a key from [platform.claude.com](https://platform.claude.com)
+and the groups the bot serves get Трохим. He answers a message that has his name
+in it in any form (Трохим, Трохиме, Трохима), a reply to one of his own answers,
+or a mention of the bot's @username; he never speaks first and stays out of
+private chats. To hear the messages he needs what the links and the money need:
+admin rights in the group, or privacy mode turned off.
+
+Every answer is a request to Anthropic's API, paid from the key's account. To
+keep that in hand he gives one answer at a time per group and answers the same
+person at most once in five seconds; calls in between are dropped.
+
+He remembers the last 30 text messages of each group, up to 500 characters of
+each, in memory only: a restart clears it, and nothing is written to the
+database. Those messages, with the first names of their authors, are what goes
+to Anthropic. The model is told who Трохим is and what the chat said, and
+nothing about the bot, its owner or its server, so there is nothing he can be
+talked into giving away. What he says goes out as plain text, and a username in
+it tags nobody.
 
 ## Who may use the bot
 

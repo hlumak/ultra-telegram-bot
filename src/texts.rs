@@ -21,6 +21,16 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 євро, фунти та злоті за поточним курсом.\n\n\
 Автор: @v_hlumak · <a href=\"https://github.com/hlumak/ultra-telegram-bot\">GitHub</a>";
 
+/// HTML. A line of `ABOUT` for a bot that has Трохим in it.
+const ABOUT_TALK: &str = "💬 Трохим — покличте його на ім'я або дайте відповідь на його \
+повідомлення, і він скаже, що думає.";
+
+/// `ABOUT` with the line about Трохим before the author's.
+pub fn about_with_talk() -> String {
+    const AUTHOR: &str = "\n\nАвтор:";
+    ABOUT.replacen(AUTHOR, &format!("\n\n{ABOUT_TALK}{AUTHOR}"), 1)
+}
+
 pub const KEYBOARD_REMOVED: &str = "⌨️ Клавіатуру прибрано";
 
 pub const GROUP_ONLY: &str = "Цю команду можна використовувати тільки в групі!";

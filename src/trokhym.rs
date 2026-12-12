@@ -52,7 +52,7 @@ const OWN_ANSWERS: usize = 50;
 /// How much of his answer is sent: a Telegram message holds 4096 characters.
 const LONGEST_ANSWER: usize = 4000;
 /// How long a person waits before he answers them again.
-const BETWEEN_CALLS: Duration = Duration::from_secs(10);
+const BETWEEN_CALLS: Duration = Duration::from_secs(5);
 
 /// Whether `text` calls him: by name, in any case and with any ending
 /// ("Трохиме", "Трохима", "Трохимчику"), or by the bot's @username.
@@ -274,12 +274,12 @@ mod tests {
         assert!(memory.begin(-200, 6, start), "another chat is free");
         memory.end(-100);
 
-        let soon = start + Duration::from_secs(5);
+        let soon = start + Duration::from_secs(3);
         assert!(!memory.begin(-100, 5, soon), "the same person, too soon");
         assert!(memory.begin(-100, 6, soon), "another person");
         memory.end(-100);
 
-        assert!(memory.begin(-100, 5, start + Duration::from_secs(11)));
+        assert!(memory.begin(-100, 5, start + Duration::from_secs(6)));
     }
 
     #[test]

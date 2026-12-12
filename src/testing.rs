@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::app::App;
+use crate::llm::Llm;
 use crate::rates::Rates;
 use crate::store::Store;
 use crate::telegram::Bot;
@@ -30,6 +31,15 @@ pub const SENT: (u16, &str) = (
 /// Telegram's answer to a request that only succeeds or fails.
 pub const DONE: (u16, &str) = (200, r#"{"ok":true,"result":true}"#);
 
+/// The model's answer "Шо треба?", as the Messages API words it.
+pub const ANSWER: (u16, &str) = (
+    200,
+    r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-haiku-5-5",
+        "content":[{"type":"thinking","thinking":"","signature":"s"},
+                   {"type":"text","text":"Шо треба?"}],
+        "stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":5}}"#,
+);
+
 /// The owner of the bot that `app_with_admin` makes.
 pub const ADMIN: u64 = 42;
 
@@ -45,6 +55,18 @@ pub async fn app(telegram: &Server, rates: &Server) -> (App, TempDir) {
 /// The same bot, owned by the user `ADMIN`: it serves only whom the owner allowed.
 pub async fn app_with_admin(telegram: &Server, rates: &Server) -> (App, TempDir) {
     app_owned_by(Some(ADMIN), telegram, rates).await
+}
+
+/// The bot of `app` with Трохим in it, who speaks through the model at `llm`.
+pub async fn app_that_talks(telegram: &Server, rates: &Server, llm: &Server) -> (App, TempDir) {
+    let (app, dir) = app(telegram, rates).await;
+    let llm = Llm::new(
+        app.bot.http(),
+        llm.url.clone(),
+        "sk-test".to_owned(),
+        "claude-haiku-5-5".to_owned(),
+    );
+    (app.talking_through(Some(llm)), dir)
 }
 
 async fn app_owned_by(admin: Option<u64>, telegram: &Server, rates: &Server) -> (App, TempDir) {
