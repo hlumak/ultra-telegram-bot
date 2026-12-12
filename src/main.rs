@@ -151,7 +151,8 @@ async fn start(config: &Config) -> Result<App> {
         members,
         downloader,
         rates,
-    ))
+    )
+    .owned_by(config.admin_id))
 }
 
 /// Long-polls for messages and button presses and handles each one in its own task, until a

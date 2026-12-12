@@ -84,3 +84,15 @@ pub const DROPPED: &str = "Стікер прибрано з паку.";
 pub const DROP_FAILED: &str = "Не вдалося прибрати стікер з паку.";
 pub const PACK_TITLE: &str = "цитати";
 pub const PACK_TITLE_ALONE: &str = "Цитати";
+
+pub const ACCESS_BY_APPROVAL: &str = "Бот працює лише з дозволу власника. \
+Я передав йому ваш запит і напишу, щойно він відповість.";
+/// HTML; `{title}` is the name of the group.
+pub const GROUP_ASKS: &str = "🆕 Група «{title}» хоче користуватися ботом.";
+/// HTML; `{who}` is the person who added the bot.
+pub const ADDED_BY: &str = "Додав: {who}";
+/// HTML; `{who}` is the person.
+pub const PERSON_ASKS: &str = "🆕 {who} хоче користуватися ботом.";
+pub const ALLOW_BUTTON: &str = "✅ Дозволити";
+pub const DENY_BUTTON: &str = "🚫 Відхилити";
+pub const DENY_AND_LEAVE_BUTTON: &str = "🚫 Відхилити й вийти";

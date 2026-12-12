@@ -78,7 +78,6 @@ pub struct Access {
     pub status: Status,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used from the next commits on"))]
 impl Access {
     /// Telegram numbers groups below zero and people above.
     pub fn is_group(&self) -> bool {

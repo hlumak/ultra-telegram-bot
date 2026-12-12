@@ -30,17 +30,29 @@ pub const SENT: (u16, &str) = (
 /// Telegram's answer to a request that only succeeds or fails.
 pub const DONE: (u16, &str) = (200, r#"{"ok":true,"result":true}"#);
 
+/// The owner of the bot that `app_with_admin` makes.
+pub const ADMIN: u64 = 42;
+
 /// What a server that was left alone has received.
 pub const NOTHING: [&str; 0] = [];
 
 /// A bot named `@multi_bot` that talks to `telegram` and reads rates from
 /// `rates`, with an empty database. The directory holds the database: keep it.
 pub async fn app(telegram: &Server, rates: &Server) -> (App, TempDir) {
+    app_owned_by(None, telegram, rates).await
+}
+
+/// The same bot, owned by the user `ADMIN`: it serves only whom the owner allowed.
+pub async fn app_with_admin(telegram: &Server, rates: &Server) -> (App, TempDir) {
+    app_owned_by(Some(ADMIN), telegram, rates).await
+}
+
+async fn app_owned_by(admin: Option<u64>, telegram: &Server, rates: &Server) -> (App, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("bot.db")).await.unwrap();
     let bot = Bot::new(format!("{}/bot1:test", telegram.url));
     let rates = Rates::new(bot.http(), format!("{}/rates", rates.url));
-    let app = App::new(bot, 1, "multi_bot".to_owned(), store, None, None, rates);
+    let app = App::new(bot, 1, "multi_bot".to_owned(), store, None, None, rates).owned_by(admin);
     (app, dir)
 }
 
@@ -52,6 +64,17 @@ pub fn group_message(text: &str) -> Message {
 /// A message with `text`, sent by user 5 to the bot privately.
 pub fn private_message(text: &str) -> Message {
     message(r#"{"id":5,"type":"private","first_name":"Ann"}"#, text)
+}
+
+/// A message with `text`, sent by the user `user_id` to the bot privately.
+pub fn private_message_from(user_id: u64, text: &str) -> Message {
+    let text = Value::from(text);
+    serde_json::from_str(&format!(
+        r#"{{"message_id":7,"date":1700000000,
+            "chat":{{"id":{user_id},"type":"private","first_name":"Ann"}},
+            "from":{{"id":{user_id},"is_bot":false,"first_name":"Ann"}},"text":{text}}}"#
+    ))
+    .unwrap()
 }
 
 /// A message with `text`, sent by user 5 to the supergroup -100 in reply to

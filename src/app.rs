@@ -11,7 +11,7 @@ use tracing::{debug, error};
 use crate::command::Command;
 use crate::downloader::Downloader;
 use crate::games;
-use crate::handlers::{about, convert, download, keyboard, quote, random, tag};
+use crate::handlers::{about, access, convert, download, keyboard, quote, random, tag};
 use crate::media_links;
 use crate::members::Members;
 use crate::money;
@@ -29,6 +29,8 @@ pub struct App {
     /// `None` when the download tools could not be installed.
     pub downloader: Option<Arc<Downloader>>,
     pub rates: Rates,
+    /// The owner, who decides who may use the bot. `None` leaves it open to everyone.
+    pub admin_id: Option<u64>,
     /// Users who ran `/set_tag_msg` in a group and now owe the bot a private
     /// message with the new content: user id → group chat id.
     pending_tag_setups: Mutex<HashMap<u64, i64>>,
@@ -52,8 +54,16 @@ impl App {
             members,
             downloader,
             rates,
+            admin_id: None,
             pending_tag_setups: Mutex::default(),
         }
+    }
+
+    /// Hands the bot to its owner: from then on it serves only whom they allowed.
+    #[must_use]
+    pub fn owned_by(mut self, admin_id: Option<u64>) -> Self {
+        self.admin_id = admin_id;
+        self
     }
 
     /// Handles one message. Failures are logged here: nothing above can act on them.
@@ -80,6 +90,10 @@ impl App {
     }
 
     async fn route(&self, message: &Message) -> Result<()> {
+        if !access::admit(self, message).await? {
+            return Ok(());
+        }
+
         if self.was_just_added(message) {
             return keyboard::remove(self, message).await;
         }
