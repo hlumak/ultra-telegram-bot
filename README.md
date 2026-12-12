@@ -99,6 +99,21 @@ updated daily. Nothing is installed system-wide.
 
 `.env`, `data/` and `libs/` are git-ignored: the token never goes into the repository.
 
+## Who may use the bot
+
+Out of the box anyone can add the bot to a group or write to it. Set `ADMIN_ID`
+to your numeric Telegram id (ask [@userinfobot](https://t.me/userinfobot)) and
+press Start in the bot, and it becomes yours to hand out:
+
+- A group it is added to, or a person who writes to it, gets no answer until
+  you allow them. The bot sends you a private message with two buttons, allow
+  or deny; denying a group makes the bot leave it.
+- `/admin` in your private chat with the bot lists everyone on the list, the
+  requests still waiting included, with a button to take each one off. A group
+  taken off is left; a person taken off may ask again, a person denied may not.
+- In an allowed group every member can use the bot.
+- Groups the bot already served before `ADMIN_ID` was set stay allowed.
+
 ## Small servers
 
 The bot itself needs little: about 9 MB of memory and a single thread while it

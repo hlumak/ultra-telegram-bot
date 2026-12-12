@@ -12,7 +12,7 @@ use crate::command::Command;
 use crate::downloader::Downloader;
 use crate::games;
 use crate::handlers::access::Press;
-use crate::handlers::{about, access, convert, download, keyboard, quote, random, tag};
+use crate::handlers::{about, access, admin, convert, download, keyboard, quote, random, tag};
 use crate::media_links;
 use crate::members::Members;
 use crate::money;
@@ -92,7 +92,7 @@ impl App {
 
     async fn route_press(&self, query: &CallbackQuery) -> Result<()> {
         match query.data.as_deref().and_then(Press::parse) {
-            Some(press) if press.from_panel => access::acknowledge(self, query, None).await,
+            Some(press) if press.from_panel => admin::press(self, query, press).await,
             Some(press) => access::answer_request(self, query, press).await,
             None => {
                 let chat_id = access::message_of(query).map(|(chat_id, _)| chat_id);
@@ -137,7 +137,10 @@ impl App {
             Some(Command::Quote) => quote::make(self, message).await,
             Some(Command::SaveQuote) => quote::save(self, message).await,
             Some(Command::DropQuote) => quote::drop_saved(self, message).await,
-            Some(Command::Start) => Ok(()),
+            Some(Command::Admin) if is_private(message) && self.is_from_owner(message) => {
+                admin::open(self, message).await
+            }
+            Some(Command::Start | Command::Admin) => Ok(()),
             None => self.route_plain(message).await,
         }
     }
@@ -173,6 +176,10 @@ impl App {
         } else {
             Ok(())
         }
+    }
+
+    fn is_from_owner(&self, message: &Message) -> bool {
+        (message.from.as_ref()).is_some_and(|user| access::is_owner(self, user.id))
     }
 
     fn was_just_added(&self, message: &Message) -> bool {

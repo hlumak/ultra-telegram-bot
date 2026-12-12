@@ -20,6 +20,8 @@ pub enum Command {
     SaveQuote,
     /// `/qd`: remove a sticker from the pack of the group.
     DropQuote,
+    /// `/admin`: the owner's panel. Not in the menu: it is for one person.
+    Admin,
 }
 
 /// The commands shown in Telegram's `/` menu, with their descriptions.
@@ -64,6 +66,7 @@ impl Command {
             "q" => Some(Self::Quote),
             "qs" => Some(Self::SaveQuote),
             "qd" => Some(Self::DropQuote),
+            "admin" => Some(Self::Admin),
             _ => None,
         }
     }
@@ -155,6 +158,16 @@ mod tests {
         assert_eq!(Command::parse("rmkb", BOT), None);
         assert_eq!(Command::parse("please /rmkb", BOT), None);
         assert_eq!(Command::parse("", BOT), None);
+    }
+
+    #[test]
+    fn the_panel_has_a_command_but_stays_out_of_the_menu() {
+        assert_eq!(Command::parse("/admin", BOT), Some(Command::Admin));
+        assert!(
+            Command::menu()
+                .iter()
+                .all(|command| command.command != "admin")
+        );
     }
 
     #[test]

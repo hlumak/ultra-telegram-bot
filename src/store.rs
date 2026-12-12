@@ -240,7 +240,6 @@ impl Store {
 }
 
 /// The access list: who may use the bot.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from the next commits on"))]
 impl Store {
     /// Where the chat stands, or `None` if it never asked.
     pub async fn access(&self, chat_id: i64) -> Result<Option<Access>> {
