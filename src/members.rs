@@ -13,11 +13,13 @@ use grammers_client::sender::SenderPoolFatHandle;
 use grammers_client::session::storages::SqliteSession;
 use grammers_client::session::types::{PeerId, PeerKind, PeerRef};
 use grammers_client::{Client, SenderPool, tl};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::info;
 
 use crate::config::MtprotoConfig;
 use crate::mentions::Member;
+use crate::quote::Content;
+use crate::quoted::{self, Preview};
 
 /// A message of a group, as far as a quote needs it.
 pub struct Fetched {
@@ -29,7 +31,8 @@ pub struct Fetched {
     pub user: Option<u64>,
     /// The tag the sender carries in the group, or their title as an admin.
     pub tag: Option<String>,
-    pub text: String,
+    /// What the message holds, with its picture already fetched if it has one.
+    pub content: Content,
 }
 
 pub struct Members {
@@ -109,7 +112,7 @@ impl Members {
         let peer = self.peer(chat_id).await?;
         let found = self.client.get_messages_by_id(peer, ids).await?;
 
-        let messages = found
+        let (mut messages, previews): (Vec<Fetched>, Vec<Option<Preview>>) = found
             .into_iter()
             .flatten()
             .filter(|message| message.action().is_none())
@@ -127,16 +130,33 @@ impl Members {
                     tl::enums::Message::Message(raw) => raw.from_rank.clone(),
                     _ => None,
                 };
-                Fetched {
+                let (content, preview) = quoted::held(&message);
+                let fetched = Fetched {
                     id: message.id(),
                     author_id,
                     name,
                     user,
                     tag,
-                    text: message.text().to_owned(),
-                }
+                    content,
+                };
+                (fetched, preview)
             })
-            .collect();
+            .unzip();
+
+        // The pictures are fetched side by side: a quote may hold ten of them.
+        let mut downloads = JoinSet::new();
+        for (index, preview) in previews.into_iter().enumerate() {
+            let Some(preview) = preview else { continue };
+            let client = self.client.clone();
+            downloads.spawn(async move { (index, preview.download(&client).await) });
+        }
+        while let Some(downloaded) = downloads.join_next().await {
+            // A picture that cannot be had stays empty, and its label is drawn.
+            if let Ok((index, Some(bytes))) = downloaded {
+                let content = messages[index].content.clone();
+                messages[index].content = content.with_image(bytes);
+            }
+        }
         Ok(messages)
     }
 

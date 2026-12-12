@@ -195,16 +195,12 @@ async fn neighbors(app: &App, message: &Message, ids: &[i32]) -> Vec<(i32, Said)
         Ok(found) => found
             .into_iter()
             .map(|found| {
-                let text = match found.text.trim() {
-                    "" => texts::QUOTED_OTHER.to_owned(),
-                    text => text.to_owned(),
-                };
                 let said = Said {
                     author_id: found.author_id,
                     name: found.name,
                     user: found.user,
                     tag: found.tag,
-                    content: Content::Text(text),
+                    content: found.content,
                     picture: None,
                 };
                 (found.id, said)

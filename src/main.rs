@@ -16,6 +16,7 @@ mod mentions;
 mod money;
 mod music;
 mod quote;
+mod quoted;
 mod rates;
 mod store;
 mod tag_message;

@@ -104,7 +104,6 @@ pub const QUOTED_STICKER: &str = "Стікер";
 pub const QUOTED_VIDEO_NOTE: &str = "📹 Відеоповідомлення";
 pub const QUOTED_AUDIO: &str = "🎵 Аудіо";
 pub const QUOTED_DOCUMENT: &str = "📎 Файл";
-pub const QUOTED_OTHER: &str = "…";
 pub const QUOTED_LOCATION: &str = "📍 Геопозиція";
 pub const QUOTED_OTHER_KIND: &str = "Повідомлення";
 /// Written over the corner of a GIF.
