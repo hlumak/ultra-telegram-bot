@@ -96,3 +96,9 @@ pub const PERSON_ASKS: &str = "🆕 {who} хоче користуватися б
 pub const ALLOW_BUTTON: &str = "✅ Дозволити";
 pub const DENY_BUTTON: &str = "🚫 Відхилити";
 pub const DENY_AND_LEAVE_BUTTON: &str = "🚫 Відхилити й вийти";
+pub const ACCESS_GRANTED: &str = "✅ Доступ надано. Надішліть /about, щоб побачити, що я вмію.";
+/// HTML; `{title}` is the group or the person.
+pub const ALLOWED_VERDICT: &str = "✅ Дозволено: {title}";
+/// HTML; `{title}` is the group or the person.
+pub const DENIED_VERDICT: &str = "🚫 Відхилено: {title}";
+pub const STALE_REQUEST: &str = "Цей запит уже неактуальний.";

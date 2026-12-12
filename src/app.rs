@@ -11,6 +11,7 @@ use tracing::{debug, error};
 use crate::command::Command;
 use crate::downloader::Downloader;
 use crate::games;
+use crate::handlers::access::Press;
 use crate::handlers::{about, access, convert, download, keyboard, quote, random, tag};
 use crate::media_links;
 use crate::members::Members;
@@ -84,8 +85,24 @@ impl App {
 
     /// Handles a press of a button under one of the bot's messages.
     pub async fn handle_callback(&self, query: CallbackQuery) {
-        if let Err(error) = convert::remove(self, &query).await {
+        if let Err(error) = self.route_press(&query).await {
             error!(user = query.from.id, "handling a button failed: {error:#}");
+        }
+    }
+
+    async fn route_press(&self, query: &CallbackQuery) -> Result<()> {
+        match query.data.as_deref().and_then(Press::parse) {
+            Some(press) if press.from_panel => access::acknowledge(self, query, None).await,
+            Some(press) => access::answer_request(self, query, press).await,
+            None => {
+                let chat_id = access::message_of(query).map(|(chat_id, _)| chat_id);
+                match chat_id {
+                    Some(chat_id) if !access::serves(self, chat_id, query.from.id).await? => {
+                        access::acknowledge(self, query, None).await
+                    }
+                    _ => convert::remove(self, query).await,
+                }
+            }
         }
     }
 

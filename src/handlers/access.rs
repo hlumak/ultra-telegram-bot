@@ -1,10 +1,14 @@
-//! Who may use the bot: the gate every message passes, and the request the
-//! owner gets about a chat that is seen for the first time.
+//! Who may use the bot: the gate every message passes, the request the
+//! owner gets about a chat that is seen for the first time, and what the
+//! owner's answer does.
 
 use anyhow::Result;
-use frankenstein::methods::SendMessageParams;
+use frankenstein::methods::{
+    AnswerCallbackQueryParams, EditMessageTextParams, LeaveChatParams, SendMessageParams,
+};
 use frankenstein::types::{
-    ButtonStyle, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyMarkup, User,
+    ButtonStyle, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    MaybeInaccessibleMessage, Message, ReplyMarkup, User,
 };
 use frankenstein::{AsyncTelegramApi, ParseMode};
 use tracing::{info, warn};
@@ -12,7 +16,7 @@ use tracing::{info, warn};
 use crate::app::App;
 use crate::mentions::escape_html;
 use crate::store::{Access, Status};
-use crate::telegram::{is_group, is_private, reply_text};
+use crate::telegram::{Target, is_group, is_private, reply_text, send_text};
 use crate::texts;
 
 /// Whether `message` may be handled. A chat seen for the first time is put
@@ -93,6 +97,161 @@ pub fn decision_buttons(origin: &str, access: &Access) -> Vec<InlineKeyboardButt
     ]
 }
 
+/// What the owner does with a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Allow,
+    Deny,
+    /// Take a chat off the list, whatever it was there as.
+    Remove,
+}
+
+/// A press of one of the owner's buttons, as its data spells it:
+/// `<ask|panel>:<allow|deny|remove>:<chat id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Press {
+    /// Whether the button is in the panel, not under a request.
+    pub from_panel: bool,
+    pub action: Action,
+    pub chat_id: i64,
+}
+
+impl Press {
+    pub fn parse(data: &str) -> Option<Self> {
+        let mut parts = data.split(':');
+        let from_panel = match parts.next()? {
+            "ask" => false,
+            "panel" => true,
+            _ => return None,
+        };
+        let action = match parts.next()? {
+            "allow" => Action::Allow,
+            "deny" => Action::Deny,
+            "remove" => Action::Remove,
+            _ => return None,
+        };
+        let chat_id = parts.next()?.parse().ok()?;
+        parts.next().is_none().then_some(Self {
+            from_panel,
+            action,
+            chat_id,
+        })
+    }
+}
+
+/// Whether the user is the owner of the bot. Nobody is when it has none.
+pub fn is_owner(app: &App, user_id: u64) -> bool {
+    app.admin_id == Some(user_id)
+}
+
+/// Whether a button under the bot's message in `chat_id` still works for the
+/// user: it does not in a chat that lost its access.
+pub async fn serves(app: &App, chat_id: i64, user_id: u64) -> Result<bool> {
+    if app.admin_id.is_none() || is_owner(app, user_id) {
+        return Ok(true);
+    }
+    let access = app.store.access(chat_id).await?;
+    Ok(access.is_some_and(|access| access.status == Status::Allowed))
+}
+
+/// Carries out a press of the owner. Returns the chat as it stood before
+/// the press, or `None` when the press changed nothing: it was not the
+/// owner's, or the chat is no longer on the list.
+pub async fn decide(app: &App, query: &CallbackQuery, press: Press) -> Result<Option<Access>> {
+    if !is_owner(app, query.from.id) {
+        return Ok(None);
+    }
+    let chat_id = press.chat_id;
+    let Some(access) = app.store.access(chat_id).await? else {
+        return Ok(None);
+    };
+
+    match (press.action, access.is_group()) {
+        (Action::Allow, group) => {
+            app.store.set_access(chat_id, Status::Allowed).await?;
+            // A person was told to wait for this; a group was told nothing.
+            if !group && access.status != Status::Allowed {
+                let told = send_text(&app.bot, Target::chat(chat_id), texts::ACCESS_GRANTED);
+                if let Err(error) = told.await {
+                    info!(chat = chat_id, "could not tell about the access: {error}");
+                }
+            }
+        }
+        (Action::Deny | Action::Remove, true) => {
+            let params = LeaveChatParams::builder().chat_id(chat_id).build();
+            // The bot may be out of the group already.
+            if let Err(error) = app.bot.leave_chat(&params).await {
+                info!(chat = chat_id, "could not leave the group: {error}");
+            }
+            app.store.forget_access(chat_id).await?;
+        }
+        (Action::Deny, false) => {
+            app.store.set_access(chat_id, Status::Denied).await?;
+        }
+        // Forgotten, not denied: the person may ask again.
+        (Action::Remove, false) => {
+            app.store.forget_access(chat_id).await?;
+        }
+    }
+    info!(chat = chat_id, action = ?press.action, "the owner decided");
+    Ok(Some(access))
+}
+
+/// A press under a request: carries it out and turns the request into its outcome.
+pub async fn answer_request(app: &App, query: &CallbackQuery, press: Press) -> Result<()> {
+    let Some(access) = decide(app, query, press).await? else {
+        let stale = is_owner(app, query.from.id).then_some(texts::STALE_REQUEST);
+        return acknowledge(app, query, stale).await;
+    };
+
+    if let Some((chat_id, message_id)) = message_of(query) {
+        let verdict = match press.action {
+            Action::Allow => texts::ALLOWED_VERDICT,
+            Action::Deny | Action::Remove => texts::DENIED_VERDICT,
+        };
+        let params = EditMessageTextParams::builder()
+            .chat_id(chat_id)
+            .message_id(message_id)
+            .text(verdict.replace("{title}", &escape_html(&label(&access))))
+            .parse_mode(ParseMode::Html)
+            .build();
+        if let Err(error) = app.bot.edit_message_text(&params).await {
+            warn!("could not rewrite a request: {error}");
+        }
+    }
+    acknowledge(app, query, None).await
+}
+
+/// Tells Telegram the press was dealt with, or its button keeps spinning;
+/// `text` is shown to the one who pressed.
+pub async fn acknowledge(app: &App, query: &CallbackQuery, text: Option<&str>) -> Result<()> {
+    let params = AnswerCallbackQueryParams::builder()
+        .callback_query_id(&query.id)
+        .maybe_text(text)
+        .build();
+    app.bot.answer_callback_query(&params).await?;
+    Ok(())
+}
+
+/// The chat and the id of the message the pressed button is under.
+pub fn message_of(query: &CallbackQuery) -> Option<(i64, i32)> {
+    match query.message.as_ref()? {
+        MaybeInaccessibleMessage::Message(message) => Some((message.chat.id, message.message_id)),
+        MaybeInaccessibleMessage::InaccessibleMessage(message) => {
+            Some((message.chat.id, message.message_id))
+        }
+    }
+}
+
+/// What to call the chat: by its name, or by its id while the name is not known.
+pub fn label(access: &Access) -> String {
+    if access.title.is_empty() {
+        access.chat_id.to_string()
+    } else {
+        access.title.clone()
+    }
+}
+
 /// Sends the owner the request about the chat `message` came from. An owner
 /// who cannot be reached still finds the request in the panel.
 async fn ask_owner(app: &App, admin_id: u64, message: &Message, title: &str) {
@@ -160,12 +319,13 @@ fn name_of(user: &User) -> String {
 
 #[cfg(test)]
 mod tests {
-    use frankenstein::types::Message;
+    use frankenstein::types::{CallbackQuery, Message};
 
+    use super::{Action, Press};
     use crate::store::Status;
     use crate::testing::{
-        ADMIN, NOTHING, SENT, app, app_with_admin, body, group_message, method, private_message,
-        private_message_from, serve,
+        ADMIN, DONE, NOTHING, SENT, app, app_with_admin, body, group_message, method,
+        private_message, private_message_from, serve,
     };
     use crate::texts;
 
@@ -487,5 +647,249 @@ mod tests {
         let moved = app.store.access(-1001).await.unwrap().unwrap();
         assert_eq!(moved.status, Status::Allowed);
         assert_eq!(telegram.requests(), NOTHING);
+    }
+
+    const BAD_REQUEST: (u16, &str) = (
+        400,
+        r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+    );
+
+    /// A press by `from` of a button with `data` under the bot's message 9 in
+    /// the owner's private chat.
+    fn press(from: u64, data: &str) -> CallbackQuery {
+        press_in(&format!(r#"{{"id":{ADMIN},"type":"private"}}"#), from, data)
+    }
+
+    fn press_in(chat: &str, from: u64, data: &str) -> CallbackQuery {
+        serde_json::from_str(&format!(
+            r#"{{"id":"press-1","from":{{"id":{from},"is_bot":false,"first_name":"Ann"}},
+                "chat_instance":"1","data":"{data}",
+                "message":{{"message_id":9,"date":1700000000,"chat":{chat}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_press_is_read_from_its_data() {
+        assert_eq!(
+            Press::parse("ask:allow:-100"),
+            Some(Press {
+                from_panel: false,
+                action: Action::Allow,
+                chat_id: -100
+            })
+        );
+        assert_eq!(
+            Press::parse("ask:deny:5"),
+            Some(Press {
+                from_panel: false,
+                action: Action::Deny,
+                chat_id: 5
+            })
+        );
+        assert_eq!(
+            Press::parse("panel:remove:5"),
+            Some(Press {
+                from_panel: true,
+                action: Action::Remove,
+                chat_id: 5
+            })
+        );
+        for data in [
+            "remove",
+            "ask:allow",
+            "ask:allow:x",
+            "ask:allow:5:6",
+            "ask:burn:5",
+            "else:allow:5",
+            "",
+        ] {
+            assert_eq!(Press::parse(data), None, "{data}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowing_a_group_opens_it_and_rewrites_the_request() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(-100, "Group <1>").await.unwrap();
+
+        app.handle_callback(press(ADMIN, "ask:allow:-100")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        let edited = body(&requests[0]);
+        assert_eq!(edited["chat_id"], ADMIN);
+        assert_eq!(edited["message_id"], 9);
+        assert_eq!(edited["text"], "✅ Дозволено: Group &lt;1&gt;");
+        assert_eq!(edited["parse_mode"], "HTML");
+        assert!(edited["reply_markup"].is_null(), "the buttons are gone");
+        assert_eq!(method(&requests[1]), "answerCallbackQuery");
+        assert_eq!(body(&requests[1])["callback_query_id"], "press-1");
+        assert!(body(&requests[1])["text"].is_null());
+        let access = app.store.access(-100).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Allowed);
+    }
+
+    #[tokio::test]
+    async fn allowing_a_person_tells_them() {
+        let telegram = serve(vec![SENT, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(5, "Ann").await.unwrap();
+
+        app.handle_callback(press(ADMIN, "ask:allow:5")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "sendMessage");
+        assert_eq!(body(&requests[0])["chat_id"], 5);
+        assert_eq!(body(&requests[0])["text"], texts::ACCESS_GRANTED);
+        assert_eq!(body(&requests[1])["text"], "✅ Дозволено: Ann");
+        assert_eq!(method(&requests[2]), "answerCallbackQuery");
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Allowed);
+    }
+
+    #[tokio::test]
+    async fn a_person_who_blocked_the_bot_is_still_allowed() {
+        let telegram = serve(vec![FORBIDDEN, SENT, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(5, "Ann").await.unwrap();
+
+        app.handle_callback(press(ADMIN, "ask:allow:5")).await;
+
+        assert_eq!(telegram.requests().len(), 3);
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Allowed);
+    }
+
+    #[tokio::test]
+    async fn denying_a_group_leaves_it_and_forgets_it() {
+        let telegram = serve(vec![DONE, SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(-100, "Group").await.unwrap();
+
+        app.handle_callback(press(ADMIN, "ask:deny:-100")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(method(&requests[0]), "leaveChat");
+        assert_eq!(body(&requests[0])["chat_id"], -100);
+        assert_eq!(method(&requests[1]), "editMessageText");
+        assert_eq!(body(&requests[1])["text"], "🚫 Відхилено: Group");
+        assert_eq!(method(&requests[2]), "answerCallbackQuery");
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn denying_a_person_is_remembered() {
+        let telegram = serve(vec![SENT, DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(5, "Ann").await.unwrap();
+
+        app.handle_callback(press(ADMIN, "ask:deny:5")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "editMessageText");
+        assert_eq!(body(&requests[0])["text"], "🚫 Відхилено: Ann");
+        assert_eq!(method(&requests[1]), "answerCallbackQuery");
+        let access = app.store.access(5).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Denied);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_decides() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(-100, "Group").await.unwrap();
+
+        app.handle_callback(press(5, "ask:allow:-100")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "answerCallbackQuery");
+        assert!(body(&requests[0])["text"].is_null());
+        let access = app.store.access(-100).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Pending);
+    }
+
+    #[tokio::test]
+    async fn without_an_owner_nobody_decides() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+        app.store.request_access(-100, "Group").await.unwrap();
+
+        app.handle_callback(press(5, "ask:allow:-100")).await;
+
+        assert_eq!(telegram.requests().len(), 1);
+        let access = app.store.access(-100).await.unwrap().unwrap();
+        assert_eq!(access.status, Status::Pending);
+    }
+
+    #[tokio::test]
+    async fn a_stale_button_says_so() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+
+        app.handle_callback(press(ADMIN, "ask:allow:-100")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "answerCallbackQuery");
+        assert_eq!(body(&requests[0])["text"], texts::STALE_REQUEST);
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_cannot_be_left_is_still_forgotten() {
+        let telegram = serve(vec![BAD_REQUEST, SENT, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+
+        app.handle_callback(press(ADMIN, "ask:deny:-100")).await;
+
+        assert_eq!(telegram.requests().len(), 3);
+        assert_eq!(app.store.access(-100).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_remove_button_of_a_chat_that_is_not_allowed_does_nothing() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        app.store.request_access(5, "Ann").await.unwrap();
+        app.store.set_access(5, Status::Denied).await.unwrap();
+
+        app.handle_callback(press_in(r#"{"id":5,"type":"private"}"#, 5, "remove"))
+            .await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(method(&requests[0]), "answerCallbackQuery");
+    }
+
+    #[tokio::test]
+    async fn the_remove_button_of_an_allowed_chat_works() {
+        let telegram = serve(vec![DONE, DONE]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_with_admin(&telegram, &rates).await;
+        allow(&app, -100, "Group").await;
+
+        app.handle_callback(press_in(GROUP, 5, "remove")).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(method(&requests[0]), "deleteMessage");
     }
 }
