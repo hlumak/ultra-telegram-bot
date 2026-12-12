@@ -89,7 +89,7 @@ is the text blocks of the reply joined; `stop_reason: "refusal"` is checked firs
 | Variable | Purpose |
 |---|---|
 | `LLM_API_KEY` | Anthropic API key. Without it Трохим does not exist |
-| `LLM_MODEL` | Default `claude-opus-5-5` (builder's call; `claude-haiku-5-5` is far cheaper) |
+| `LLM_MODEL` | Default `claude-haiku-5-5` (the owner's choice) |
 | `LLM_API_URL` | Default `https://api.anthropic.com`; the tests point it at a local server |
 
 ## Left to the builder

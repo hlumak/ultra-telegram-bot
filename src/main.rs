@@ -22,6 +22,7 @@ mod telegram;
 #[cfg(test)]
 mod testing;
 mod texts;
+mod trokhym;
 
 use std::sync::Arc;
 use std::time::Duration;
