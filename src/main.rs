@@ -9,6 +9,7 @@ mod config;
 mod downloader;
 mod games;
 mod handlers;
+mod llm;
 mod media_links;
 mod members;
 mod mentions;

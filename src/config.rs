@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
+use crate::llm;
+
 pub struct Config {
     pub bot_token: String,
     /// Where the Bot API is, when it is not Telegram's own: a self-hosted
@@ -25,6 +27,16 @@ pub struct Config {
     pub music_proxy: Option<String>,
     /// The owner's numeric Telegram id. `None` leaves the bot open to everyone.
     pub admin_id: Option<u64>,
+    /// `None` when `LLM_API_KEY` is absent: Трохим then does not exist.
+    pub llm: Option<LlmConfig>,
+}
+
+/// The model that speaks for Трохим and how to reach it.
+pub struct LlmConfig {
+    pub api_key: String,
+    pub model: String,
+    /// Where the Messages API is, without a trailing slash.
+    pub api_url: String,
 }
 
 pub struct MtprotoConfig {
@@ -65,6 +77,18 @@ impl Config {
             .transpose()
             .context("ADMIN_ID must be a number: your numeric Telegram id, not a username")?;
 
+        let llm = get("LLM_API_KEY").map(|key| LlmConfig {
+            api_key: key.trim().to_owned(),
+            model: get("LLM_MODEL").map_or_else(
+                || llm::DEFAULT_MODEL.to_owned(),
+                |model| model.trim().to_owned(),
+            ),
+            api_url: get("LLM_API_URL").map_or_else(
+                || llm::ANTHROPIC.to_owned(),
+                |url| url.trim().trim_end_matches('/').to_owned(),
+            ),
+        });
+
         Ok(Self {
             bot_token,
             bot_api_url: get("BOT_API_URL").map(|url| url.trim().trim_end_matches('/').to_owned()),
@@ -77,6 +101,7 @@ impl Config {
                 .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on")),
             music_proxy: get("MUSIC_PROXY").map(|proxy| proxy.trim().to_owned()),
             admin_id,
+            llm,
         })
     }
 }
@@ -114,6 +139,7 @@ mod tests {
         assert!(!config.third_party_fallback);
         assert!(config.music_proxy.is_none());
         assert!(config.admin_id.is_none());
+        assert!(config.llm.is_none());
     }
 
     #[test]
@@ -172,6 +198,37 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("ADMIN_ID"), "{error}");
+    }
+
+    #[test]
+    fn without_a_key_there_is_no_llm() {
+        assert!(config(&[("BOT_TOKEN", "1:a")]).unwrap().llm.is_none());
+        // A model without a key is not enough to talk.
+        let config = config(&[("BOT_TOKEN", "1:a"), ("LLM_MODEL", "claude-opus-5-5")]).unwrap();
+        assert!(config.llm.is_none());
+    }
+
+    #[test]
+    fn a_key_alone_takes_the_default_model_and_address() {
+        let config = config(&[("BOT_TOKEN", "1:a"), ("LLM_API_KEY", " sk-1 ")]).unwrap();
+        let llm = config.llm.unwrap();
+        assert_eq!(llm.api_key, "sk-1");
+        assert_eq!(llm.model, "claude-haiku-5-5");
+        assert_eq!(llm.api_url, "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn the_model_and_address_can_be_set() {
+        let config = config(&[
+            ("BOT_TOKEN", "1:a"),
+            ("LLM_API_KEY", "sk-1"),
+            ("LLM_MODEL", " claude-opus-5-5 "),
+            ("LLM_API_URL", "http://127.0.0.1:9000/"),
+        ])
+        .unwrap();
+        let llm = config.llm.unwrap();
+        assert_eq!(llm.model, "claude-opus-5-5");
+        assert_eq!(llm.api_url, "http://127.0.0.1:9000");
     }
 
     #[test]
