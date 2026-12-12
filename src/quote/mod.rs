@@ -136,10 +136,6 @@ pub struct Image {
 }
 
 /// What a message holds.
-#[allow(
-    dead_code,
-    reason = "the handler starts making these in the next change"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Text(String),
@@ -181,10 +177,6 @@ pub enum Content {
 }
 
 /// The drawing on a card.
-#[allow(
-    dead_code,
-    reason = "the handler starts making these in the next change"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Audio,
@@ -195,6 +187,18 @@ pub enum Icon {
 }
 
 impl Content {
+    /// The content with `bytes` as its picture, if it is drawn from one.
+    #[must_use]
+    pub fn with_image(mut self, bytes: Arc<[u8]>) -> Self {
+        match &mut self {
+            Self::Picture { image, .. } | Self::Round { image, .. } | Self::Sticker { image } => {
+                image.bytes = bytes;
+            }
+            Self::Text(_) | Self::Voice { .. } | Self::Card { .. } | Self::Poll { .. } => {}
+        }
+        self
+    }
+
     /// The picture the content is drawn from, if it is drawn from one.
     fn image(&self) -> Option<&Image> {
         match self {
@@ -206,11 +210,22 @@ impl Content {
     }
 }
 
+/// Which of the sizes Telegram keeps a picture in to draw it from, given
+/// their `widths`: the first that is wide enough for a bubble, or else the
+/// widest. `None` if there are none.
+pub fn fitting(widths: &[u32]) -> Option<usize> {
+    /// A bubble is 340 units wide, and a unit is about a pixel and a half.
+    const ENOUGH: u32 = 320;
+    widths
+        .iter()
+        .position(|width| *width >= ENOUGH)
+        .or_else(|| {
+            let widest = widths.iter().max()?;
+            widths.iter().position(|width| width == widest)
+        })
+}
+
 /// A length of time as a player shows it: "0:07", "12:34", "1:02:03".
-#[allow(
-    dead_code,
-    reason = "the handler starts making these in the next change"
-)]
 pub fn clock(seconds: u32) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
@@ -221,10 +236,6 @@ pub fn clock(seconds: u32) -> String {
 }
 
 /// The size of a file in the unit that fits it: "512 Б", "1,4 КБ", "20 МБ".
-#[allow(
-    dead_code,
-    reason = "the handler starts making these in the next change"
-)]
 pub fn size(bytes: u64) -> String {
     let unit = (1..texts::UNITS.len())
         .rev()
@@ -781,7 +792,9 @@ fn nearest(coordinate: f32) -> i32 {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Author, Content, Icon, Image, Quote, Status, Sticker, clock, render, size};
+    use super::{
+        Author, Content, Icon, Image, Quote, Status, Sticker, clock, fitting, render, size,
+    };
 
     const RED_PHOTO: &[u8] = include_bytes!("../fixtures/red.jpg");
     /// The color of the bubble, and the name colors of the authors 0, 2 and 5.
@@ -1302,6 +1315,14 @@ mod tests {
                 shown.height
             );
         }
+    }
+
+    #[test]
+    fn a_picture_is_drawn_from_the_first_size_that_is_wide_enough() {
+        assert_eq!(fitting(&[90, 320, 1280]), Some(1));
+        assert_eq!(fitting(&[90, 160]), Some(1));
+        assert_eq!(fitting(&[160, 90]), Some(0));
+        assert_eq!(fitting(&[]), None);
     }
 
     #[test]

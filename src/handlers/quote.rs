@@ -13,12 +13,12 @@ use frankenstein::methods::{
     GetCustomEmojiStickersParams, GetFileParams, GetUserProfilePhotosParams, SendStickerParams,
 };
 use frankenstein::stickers::{InputSticker, Sticker, StickerFormat};
-use frankenstein::types::{Chat, ChatType, Message, MessageOrigin, User};
+use frankenstein::types::{Chat, ChatType, Message, MessageOrigin, PhotoSize, User};
 use tracing::{debug, info, warn};
 
 use crate::app::App;
 use crate::handlers::download::text_of;
-use crate::quote::{self, Author, Content, Quote, Status};
+use crate::quote::{self, Author, Content, Icon, Image, Quote, Status};
 use crate::store::Pack;
 use crate::telegram::{Target, is_group, reply_html, reply_text, reply_to};
 use crate::texts;
@@ -43,7 +43,9 @@ struct Said {
     user: Option<u64>,
     /// The tag the author carries in this group, or their title as an admin.
     tag: Option<String>,
-    text: String,
+    content: Content,
+    /// The file Telegram keeps the picture of the content in, to be fetched.
+    picture: Option<String>,
 }
 
 /// `/q`: answers with a sticker of the message the command replies to.
@@ -76,7 +78,7 @@ pub async fn make(app: &App, message: &Message) -> Result<()> {
     }
 
     let count = messages.len();
-    let quotes = with_photos(app, messages).await;
+    let quotes = with_looks(app, messages).await;
     if let Err(error) = send(app, message, quotes).await {
         warn!(chat = message.chat.id, "no quote sticker: {error:#}");
         return Ok(reply_text(&app.bot, message, texts::QUOTE_FAILED).await?);
@@ -202,7 +204,8 @@ async fn neighbors(app: &App, message: &Message, ids: &[i32]) -> Vec<(i32, Said)
                     name: found.name,
                     user: found.user,
                     tag: found.tag,
-                    text,
+                    content: Content::Text(text),
+                    picture: None,
                 };
                 (found.id, said)
             })
@@ -218,8 +221,8 @@ async fn neighbors(app: &App, message: &Message, ids: &[i32]) -> Vec<(i32, Said)
 }
 
 /// Turns what was said into quotes, each with the photo and the emoji status
-/// of its author.
-async fn with_photos(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
+/// of its author, and with its own picture if it has one.
+async fn with_looks(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
     type Looks = (Option<Arc<[u8]>>, Option<Status>);
     let mut known: HashMap<u64, Looks> = HashMap::new();
     let mut quotes = Vec::with_capacity(messages.len());
@@ -234,6 +237,14 @@ async fn with_photos(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
             }
             None => (None, None),
         };
+        // A picture that cannot be had stays empty, and its label is drawn.
+        let content = match &said.picture {
+            Some(picture) => match file(app, picture).await {
+                Some(bytes) => said.content.with_image(bytes),
+                None => said.content,
+            },
+            None => said.content,
+        };
         quotes.push(Quote {
             author: Author {
                 id: said.author_id,
@@ -242,7 +253,7 @@ async fn with_photos(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
                 tag: said.tag,
                 status,
             },
-            content: Content::Text(said.text),
+            content,
         });
     }
     quotes
@@ -419,12 +430,14 @@ fn said(message: &Message) -> Said {
         Some(_) => None,
         None => message.sender_tag.clone(),
     };
+    let (content, picture) = content(message);
     Said {
         author_id,
         name,
         user,
         tag,
-        text: content(message),
+        content,
+        picture,
     }
 }
 
@@ -455,39 +468,155 @@ fn id_of_name(name: &str) -> i64 {
     i64::from_ne_bytes(hash.to_ne_bytes())
 }
 
-/// The words of `message`, or a word for what it holds instead of words.
-fn content(message: &Message) -> String {
-    let text = text_of(message).trim();
-    if !text.is_empty() {
-        return text.to_owned();
+/// What `message` holds, with its picture still to be fetched, and the file
+/// Telegram keeps that picture in.
+fn content(message: &Message) -> (Content, Option<String>) {
+    let caption = text_of(message).trim();
+    let words = |label: &str| {
+        let words = if caption.is_empty() { label } else { caption };
+        (Content::Text(words.to_owned()), None)
+    };
+    let unfetched = |label: &str| Image {
+        bytes: Arc::from(&[][..]),
+        label: label.to_owned(),
+    };
+    // A picture hidden under a spoiler stays hidden, and one Telegram keeps
+    // no preview of cannot be shown.
+    let shown = |preview: Option<&PhotoSize>| {
+        preview
+            .filter(|_| message.has_media_spoiler != Some(true))
+            .map(|preview| preview.file_id.clone())
+    };
+    let picture = |label: &str, preview: Option<&PhotoSize>, plays: bool, badge: Option<String>| {
+        let Some(file) = shown(preview) else {
+            return words(label);
+        };
+        let picture = Content::Picture {
+            image: unfetched(label),
+            plays,
+            badge,
+            caption: caption.to_owned(),
+        };
+        (picture, Some(file))
+    };
+
+    if let Some(sizes) = &message.photo {
+        let widths: Vec<u32> = sizes.iter().map(|size| size.width).collect();
+        let fitting = quote::fitting(&widths).map(|index| &sizes[index]);
+        return picture(texts::QUOTED_PHOTO, fitting, false, None);
+    }
+    if let Some(animation) = &message.animation {
+        let badge = Some(texts::QUOTED_GIF.to_owned());
+        return picture(
+            texts::QUOTED_ANIMATION,
+            animation.thumbnail.as_ref(),
+            false,
+            badge,
+        );
+    }
+    if let Some(video) = &message.video {
+        let badge = Some(quote::clock(video.duration));
+        return picture(texts::QUOTED_VIDEO, video.thumbnail.as_ref(), true, badge);
+    }
+    if let Some(note) = &message.video_note {
+        let Some(file) = shown(note.thumbnail.as_ref()) else {
+            return words(texts::QUOTED_VIDEO_NOTE);
+        };
+        let round = Content::Round {
+            image: unfetched(texts::QUOTED_VIDEO_NOTE),
+            badge: Some(quote::clock(note.duration)),
+        };
+        return (round, Some(file));
     }
     if let Some(sticker) = &message.sticker {
-        return match &sticker.emoji {
+        let label = match &sticker.emoji {
             Some(emoji) => format!("{emoji} {}", texts::QUOTED_STICKER),
             None => texts::QUOTED_STICKER.to_owned(),
         };
+        // One that moves is a film or a drawing program; its preview is a picture.
+        let file = if sticker.is_animated || sticker.is_video {
+            sticker.thumbnail.as_ref().map(|preview| &preview.file_id)
+        } else {
+            Some(&sticker.file_id)
+        };
+        return match file {
+            Some(file) => {
+                let image = unfetched(&label);
+                (Content::Sticker { image }, Some(file.clone()))
+            }
+            None => (Content::Text(label), None),
+        };
     }
+    (without_picture(message, caption), None)
+}
 
-    let kind = if message.photo.is_some() {
-        texts::QUOTED_PHOTO
-    } else if message.animation.is_some() {
-        texts::QUOTED_ANIMATION
-    } else if message.video.is_some() {
-        texts::QUOTED_VIDEO
-    } else if message.voice.is_some() {
-        texts::QUOTED_VOICE
-    } else if message.video_note.is_some() {
-        texts::QUOTED_VIDEO_NOTE
-    } else if message.audio.is_some() {
-        texts::QUOTED_AUDIO
-    } else if message.document.is_some() {
-        texts::QUOTED_DOCUMENT
-    } else if message.poll.is_some() {
-        texts::QUOTED_POLL
-    } else {
-        texts::QUOTED_OTHER
+/// What a `message` that is drawn from no picture holds. `caption` is its text.
+fn without_picture(message: &Message, caption: &str) -> Content {
+    let card = |icon: Icon, title: &str, detail: String| Content::Card {
+        icon,
+        title: title.to_owned(),
+        detail,
     };
-    kind.to_owned()
+
+    if let Some(voice) = &message.voice {
+        Content::Voice {
+            waveform: made_up_waveform(&voice.file_unique_id),
+            duration: quote::clock(voice.duration),
+        }
+    } else if let Some(audio) = &message.audio {
+        let title = audio.title.as_deref().or(audio.file_name.as_deref());
+        let length = quote::clock(audio.duration);
+        let detail = match &audio.performer {
+            Some(performer) => format!("{performer} · {length}"),
+            None => length,
+        };
+        card(Icon::Audio, title.unwrap_or(texts::QUOTED_AUDIO), detail)
+    } else if let Some(document) = &message.document {
+        let name = document.file_name.as_deref();
+        let size = document.file_size.map_or_else(String::new, quote::size);
+        card(Icon::File, name.unwrap_or(texts::QUOTED_DOCUMENT), size)
+    } else if let Some(poll) = &message.poll {
+        Content::Poll {
+            question: poll.question.clone(),
+            options: poll
+                .options
+                .iter()
+                .map(|option| option.text.clone())
+                .collect(),
+        }
+    } else if let Some(venue) = &message.venue {
+        card(Icon::Place, &venue.title, venue.address.clone())
+    } else if message.location.is_some() {
+        card(Icon::Place, texts::QUOTED_LOCATION, String::new())
+    } else if let Some(contact) = &message.contact {
+        let name = match &contact.last_name {
+            Some(last_name) => format!("{} {last_name}", contact.first_name),
+            None => contact.first_name.clone(),
+        };
+        card(Icon::Contact, &name, contact.phone_number.clone())
+    } else if let Some(dice) = &message.dice {
+        Content::Text(format!("{} {}", dice.emoji, dice.value))
+    } else if !caption.is_empty() {
+        Content::Text(caption.to_owned())
+    } else {
+        card(Icon::Other, texts::QUOTED_OTHER_KIND, String::new())
+    }
+}
+
+/// Bars for a voice message the Bot API gives no waveform of: they look like
+/// speech, and are the same for the same `seed`.
+fn made_up_waveform(seed: &str) -> Vec<u8> {
+    // The steps of a linear congruential generator, from Knuth's MMIX.
+    let mut state = id_of_name(seed).cast_unsigned();
+    (0..32)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // The top five bits are a number up to 31.
+            u8::try_from(state >> 59).unwrap_or_default()
+        })
+        .collect()
 }
 
 /// The name of the sticker pack of a group: Telegram wants it to end with the bot's name.
@@ -524,9 +653,14 @@ fn emoji(command: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use frankenstein::types::Message;
 
-    use super::{Said, chosen, emoji, left_out, pack_name, pack_title, said, span};
+    use super::{
+        Said, chosen, content, emoji, left_out, made_up_waveform, pack_name, pack_title, said, span,
+    };
+    use crate::quote::{Content, Icon, Image};
     use crate::store::Pack;
     use crate::testing::{
         DONE, SENT, app, body, group_message, group_reply, method, private_message, serve,
@@ -637,7 +771,8 @@ mod tests {
                 name: "Bob Stone".to_owned(),
                 user: Some(6),
                 tag: None,
-                text: "привіт".to_owned(),
+                content: Content::Text("привіт".to_owned()),
+                picture: None,
             }
         );
     }
@@ -715,23 +850,227 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_message_without_text_is_quoted_by_its_caption_or_by_what_it_is() {
-        let from = r#""from":{"id":6,"is_bot":false,"first_name":"Bob"}"#;
-        let photo = r#""photo":[{"file_id":"p","file_unique_id":"u","width":90,"height":90}]"#;
-        let voice = r#""voice":{"file_id":"v","file_unique_id":"u","duration":3}"#;
+    const FROM_BOB: &str = r#""from":{"id":6,"is_bot":false,"first_name":"Bob"}"#;
 
-        let captioned = parsed(&format!(r#"{from},{photo},"caption":"мій кіт""#));
-        assert_eq!(said(&captioned).text, "мій кіт");
+    /// What a message of Bob with these other fields holds.
+    fn held(rest: &str) -> (Content, Option<String>) {
+        content(&parsed(&format!("{FROM_BOB},{rest}")))
+    }
+
+    /// A picture not fetched yet, which `label` stands in for.
+    fn unfetched(label: &str) -> Image {
+        Image {
+            bytes: Arc::from(&b""[..]),
+            label: label.to_owned(),
+        }
+    }
+
+    fn text(text: &str) -> (Content, Option<String>) {
+        (Content::Text(text.to_owned()), None)
+    }
+
+    fn card(icon: Icon, title: &str, detail: &str) -> (Content, Option<String>) {
+        let card = Content::Card {
+            icon,
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+        };
+        (card, None)
+    }
+
+    #[test]
+    fn a_photo_is_quoted_as_a_picture_of_fitting_size() {
+        let sizes = |widths: &[(u32, &str)]| {
+            let sizes: Vec<String> = widths
+                .iter()
+                .map(|(width, id)| {
+                    format!(
+                        r#"{{"file_id":"{id}","file_unique_id":"u{id}","width":{width},"height":90}}"#
+                    )
+                })
+                .collect();
+            format!(r#""photo":[{}]"#, sizes.join(","))
+        };
+        let picture = |caption: &str| Content::Picture {
+            image: unfetched(texts::QUOTED_PHOTO),
+            plays: false,
+            badge: None,
+            caption: caption.to_owned(),
+        };
+
+        let three = sizes(&[(90, "s"), (320, "m"), (1280, "l")]);
         assert_eq!(
-            said(&parsed(&format!("{from},{photo}"))).text,
-            texts::QUOTED_PHOTO
+            held(&format!(r#"{three},"caption":"море""#)),
+            (picture("море"), Some("m".to_owned()))
+        );
+        let two = sizes(&[(90, "s"), (160, "m")]);
+        assert_eq!(held(&two), (picture(""), Some("m".to_owned())));
+    }
+
+    #[test]
+    fn a_photo_under_a_spoiler_is_not_shown() {
+        let photo = r#""photo":[{"file_id":"p","file_unique_id":"u","width":320,"height":90}],
+            "has_media_spoiler":true"#;
+        assert_eq!(held(photo), text(texts::QUOTED_PHOTO));
+        assert_eq!(held(&format!(r#"{photo},"caption":"тсс""#)), text("тсс"));
+
+        let video = r#""video":{"file_id":"v","file_unique_id":"u","width":320,"height":90,
+            "duration":5,"thumbnail":{"file_id":"t","file_unique_id":"ut","width":320,"height":90}},
+            "has_media_spoiler":true"#;
+        assert_eq!(held(video), text(texts::QUOTED_VIDEO));
+    }
+
+    #[test]
+    fn a_video_message_is_quoted_as_a_circle_with_its_length() {
+        let note = r#""video_note":{"file_id":"v","file_unique_id":"u","length":240,"duration":7,
+            "thumbnail":{"file_id":"t","file_unique_id":"ut","width":240,"height":240}}"#;
+        let round = Content::Round {
+            image: unfetched(texts::QUOTED_VIDEO_NOTE),
+            badge: Some("0:07".to_owned()),
+        };
+        assert_eq!(held(note), (round, Some("t".to_owned())));
+
+        let bare = r#""video_note":{"file_id":"v","file_unique_id":"u","length":240,"duration":7}"#;
+        assert_eq!(held(bare), text(texts::QUOTED_VIDEO_NOTE));
+    }
+
+    #[test]
+    fn a_video_plays_and_a_gif_says_what_it_is() {
+        let thumbnail =
+            r#""thumbnail":{"file_id":"t","file_unique_id":"ut","width":320,"height":90}"#;
+        let video = format!(
+            r#""video":{{"file_id":"v","file_unique_id":"u","width":320,"height":90,"duration":65,
+            {thumbnail}}},"caption":"дивись""#
+        );
+        let expected = Content::Picture {
+            image: unfetched(texts::QUOTED_VIDEO),
+            plays: true,
+            badge: Some("1:05".to_owned()),
+            caption: "дивись".to_owned(),
+        };
+        assert_eq!(held(&video), (expected, Some("t".to_owned())));
+
+        // Telegram describes a GIF as a file as well.
+        let gif = format!(
+            r#""animation":{{"file_id":"a","file_unique_id":"u","width":320,"height":90,
+            "duration":2,{thumbnail}}},"document":{{"file_id":"a","file_unique_id":"u"}}"#
+        );
+        let expected = Content::Picture {
+            image: unfetched(texts::QUOTED_ANIMATION),
+            plays: false,
+            badge: Some("GIF".to_owned()),
+            caption: String::new(),
+        };
+        assert_eq!(held(&gif), (expected, Some("t".to_owned())));
+    }
+
+    #[test]
+    fn a_still_sticker_is_itself_and_a_moving_one_is_its_preview() {
+        let sticker = |moving: &str, rest: &str| {
+            format!(
+                r#""sticker":{{"file_id":"whole","file_unique_id":"u","type":"regular","width":512,
+                "height":512,"is_animated":false,"is_video":{moving},"emoji":"😀"{rest}}}"#
+            )
+        };
+        let thumbnail =
+            r#","thumbnail":{"file_id":"th","file_unique_id":"ut","width":128,"height":128}"#;
+        let drawn = Content::Sticker {
+            image: unfetched("😀 Стікер"),
+        };
+
+        assert_eq!(
+            held(&sticker("false", thumbnail)),
+            (drawn.clone(), Some("whole".to_owned()))
         );
         assert_eq!(
-            said(&parsed(&format!("{from},{voice}"))).text,
-            texts::QUOTED_VOICE
+            held(&sticker("true", thumbnail)),
+            (drawn, Some("th".to_owned()))
         );
-        assert_eq!(said(&parsed(from)).text, texts::QUOTED_OTHER);
+        assert_eq!(held(&sticker("true", "")), text("😀 Стікер"));
+    }
+
+    #[test]
+    fn a_voice_message_gets_bars_that_stay_the_same() {
+        assert_eq!(made_up_waveform("a"), made_up_waveform("a"));
+        assert_ne!(made_up_waveform("a"), made_up_waveform("b"));
+        assert_eq!(made_up_waveform("a").len(), 32);
+        assert!(made_up_waveform("a").iter().all(|bar| *bar <= 31));
+
+        let voice = r#""voice":{"file_id":"v","file_unique_id":"a","duration":83}"#;
+        let expected = Content::Voice {
+            waveform: made_up_waveform("a"),
+            duration: "1:23".to_owned(),
+        };
+        assert_eq!(held(voice), (expected, None));
+    }
+
+    #[test]
+    fn audio_files_polls_places_and_contacts_are_cards() {
+        let audio = |rest: &str| {
+            format!(r#""audio":{{"file_id":"a","file_unique_id":"u","duration":224{rest}}}"#)
+        };
+        assert_eq!(
+            held(&audio(r#","performer":"Океан Ельзи","title":"Обійми""#)),
+            card(Icon::Audio, "Обійми", "Океан Ельзи · 3:44")
+        );
+        assert_eq!(
+            held(&audio(r#","file_name":"track.mp3""#)),
+            card(Icon::Audio, "track.mp3", "3:44")
+        );
+        assert_eq!(
+            held(&audio("")),
+            card(Icon::Audio, texts::QUOTED_AUDIO, "3:44")
+        );
+
+        assert_eq!(
+            held(
+                r#""document":{"file_id":"d","file_unique_id":"u","file_name":"звіт.pdf","file_size":1434},
+                "caption":"ось""#
+            ),
+            card(Icon::File, "звіт.pdf", "1,4 КБ")
+        );
+        assert_eq!(
+            held(r#""document":{"file_id":"d","file_unique_id":"u"}"#),
+            card(Icon::File, texts::QUOTED_DOCUMENT, "")
+        );
+
+        let poll = r#""poll":{"id":"1","question":"Що їмо?","options":[
+            {"text":"Борщ","voter_count":0},{"text":"Сало","voter_count":2}],
+            "total_voter_count":2,"is_closed":false,"is_anonymous":true,"type":"regular",
+            "allows_multiple_answers":false}"#;
+        let expected = Content::Poll {
+            question: "Що їмо?".to_owned(),
+            options: vec!["Борщ".to_owned(), "Сало".to_owned()],
+        };
+        assert_eq!(held(poll), (expected, None));
+
+        let location = r#""location":{"latitude":49.84,"longitude":24.02}"#;
+        assert_eq!(
+            held(location),
+            card(Icon::Place, texts::QUOTED_LOCATION, "")
+        );
+        assert_eq!(
+            held(&format!(
+                r#"{location},"venue":{{{location},"title":"Опера","address":"пр. Свободи, 28"}}"#
+            )),
+            card(Icon::Place, "Опера", "пр. Свободи, 28")
+        );
+        assert_eq!(
+            held(
+                r#""contact":{"phone_number":"+380440000000","first_name":"Тарас","last_name":"Шевченко"}"#
+            ),
+            card(Icon::Contact, "Тарас Шевченко", "+380440000000")
+        );
+    }
+
+    #[test]
+    fn a_dice_is_its_emoji_and_value_and_words_are_words() {
+        assert_eq!(held(r#""dice":{"emoji":"🎲","value":4}"#), text("🎲 4"));
+        assert_eq!(held(r#""text":" привіт ""#), text("привіт"));
+        assert_eq!(
+            content(&parsed(FROM_BOB)),
+            card(Icon::Other, texts::QUOTED_OTHER_KIND, "")
+        );
     }
 
     #[test]
@@ -867,6 +1206,55 @@ mod tests {
         assert_eq!(method(&requests[3]), "getFile");
         assert_eq!(body(&requests[3])["file_id"], "preview");
         assert_eq!(method(&requests[4]), "sendSticker");
+    }
+
+    /// A photo Bob sent, in two sizes.
+    fn photo_of_bob() -> String {
+        in_group(
+            r#""from":{"id":6,"is_bot":false,"first_name":"Bob"},"photo":[
+            {"file_id":"tiny","file_unique_id":"t","width":90,"height":60},
+            {"file_id":"fitting","file_unique_id":"f","width":320,"height":213}]"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_picture_of_a_quoted_photo_is_fetched_and_the_sticker_sent() {
+        const FILE: (u16, &str) = (
+            200,
+            r#"{"ok":true,"result":{"file_id":"fitting","file_unique_id":"f","file_path":"photos/file_9.jpg"}}"#,
+        );
+        // Not a picture: the sticker is made all the same, with the label.
+        const PICTURE: (u16, &str) = (200, "not a picture");
+        let telegram = serve(vec![NO_PHOTOS, NO_STATUS, FILE, PICTURE, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q", &photo_of_bob())).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(method(&requests[2]), "getFile");
+        assert_eq!(body(&requests[2])["file_id"], "fitting");
+        assert!(
+            requests[3].starts_with("GET /file/bot1:test/photos/file_9.jpg HTTP/1.1\r\n"),
+            "{}",
+            requests[3]
+        );
+        assert_eq!(method(&requests[4]), "sendSticker");
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_cannot_be_fetched_does_not_stop_the_sticker() {
+        let telegram = serve(vec![NO_PHOTOS, NO_STATUS, REFUSED, SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        app.handle(group_reply("/q", &photo_of_bob())).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(method(&requests[2]), "getFile");
+        assert_eq!(method(&requests[3]), "sendSticker");
     }
 
     #[tokio::test]

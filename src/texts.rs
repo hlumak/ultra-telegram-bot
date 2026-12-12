@@ -101,12 +101,14 @@ pub const QUOTED_PHOTO: &str = "🖼 Фото";
 pub const QUOTED_VIDEO: &str = "🎬 Відео";
 pub const QUOTED_ANIMATION: &str = "🎞 GIF";
 pub const QUOTED_STICKER: &str = "Стікер";
-pub const QUOTED_VOICE: &str = "🎤 Голосове повідомлення";
 pub const QUOTED_VIDEO_NOTE: &str = "📹 Відеоповідомлення";
 pub const QUOTED_AUDIO: &str = "🎵 Аудіо";
 pub const QUOTED_DOCUMENT: &str = "📎 Файл";
-pub const QUOTED_POLL: &str = "📊 Опитування";
 pub const QUOTED_OTHER: &str = "…";
+pub const QUOTED_LOCATION: &str = "📍 Геопозиція";
+pub const QUOTED_OTHER_KIND: &str = "Повідомлення";
+/// Written over the corner of a GIF.
+pub const QUOTED_GIF: &str = "GIF";
 /// The units a file is measured in, each 1024 of the one before.
 pub const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
 

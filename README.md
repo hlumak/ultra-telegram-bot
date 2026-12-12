@@ -74,8 +74,10 @@ cannot fetch a message by its id.
 
 The group's sticker pack is created by the first `/qs`. Telegram wants every pack
 to belong to a person, so it belongs to whoever sent that first `/qs`; the bot
-keeps adding to it on their behalf. Quotes show plain text: formatting, pictures
-and custom emoji inside the quoted messages are left out.
+keeps adding to it on their behalf. A quote paints what a message holds: a photo, a video message in
+its circle, a sticker, a voice message, a file, a poll. The sticker is a still
+picture, so a video or a GIF is shown as its preview frame, and a photo sent
+under a spoiler stays hidden. Formatting and custom emoji inside text are left out.
 
 Exchange rates come from Coinbase's public API, which needs no key. They are
 fetched when the first amount shows up and refreshed at most once an hour; if
