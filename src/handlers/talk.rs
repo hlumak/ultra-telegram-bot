@@ -30,22 +30,24 @@ pub async fn hear(app: &App, message: &Message) {
     }
 
     let chat_id = message.chat.id;
-    talk.memory.hear(chat_id, &user.first_name, text);
+    let line = talk.memory.hear(chat_id, &user.first_name, text);
 
     let answers_him = (message.reply_to_message.as_deref())
         .is_some_and(|replied| talk.memory.is_his(chat_id, replied.message_id));
     if !answers_him && !trokhym::names_him(text, &app.bot_username) {
         return;
     }
-    if !talk.memory.begin(chat_id, user.id, Instant::now()) {
+    let Some(turn) = talk.memory.begin(chat_id, user.id, Instant::now()) else {
         return;
-    }
+    };
     let _turn = Turn {
         memory: &talk.memory,
         chat_id,
     };
+    // Whoever called him while he was answering waits here for their turn.
+    let _speaking = turn.lock().await;
 
-    match answer(app, talk, message).await {
+    match answer(app, talk, message, &line).await {
         Ok(()) => info!(chat = chat_id, user = user.id, "Трохим answered"),
         Err(error) => error!(chat = chat_id, "Трохим could not answer: {error:#}"),
     }
@@ -54,13 +56,13 @@ pub async fn hear(app: &App, message: &Message) {
 /// How many times he reads the past of a chat for one answer.
 const LOOKUPS: usize = 2;
 
-/// Asks the model for his answer to `message` and sends it.
-async fn answer(app: &App, talk: &Talk, message: &Message) -> Result<()> {
+/// Asks the model for his answer to `message`, remembered as `line`, and sends it.
+async fn answer(app: &App, talk: &Talk, message: &Message, line: &str) -> Result<()> {
     let chat_id = message.chat.id;
     let people = people(app, talk, chat_id).await;
     let now = (SystemTime::now().duration_since(UNIX_EPOCH))
         .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
-    let request = trokhym::request(now, &people, &talk.memory.transcript(chat_id));
+    let request = trokhym::request(now, &people, &talk.memory.transcript(chat_id), line);
     // Only a supergroup has a past that can be read.
     let past = (app.members.as_ref())
         .filter(|_| message.chat.type_field == ChatType::Supergroup)
@@ -338,6 +340,35 @@ mod tests {
         assert_eq!(llm.requests().len(), 1);
         assert_eq!(body(&llm.requests()[0])["system"], trokhym::PERSONA);
         assert!(asked(&llm, 0).contains("Ann: Трохиме, ти тут?"));
+    }
+
+    #[tokio::test]
+    async fn two_who_call_him_at_once_are_both_answered_in_turn() {
+        let telegram = serve(vec![SENT, SENT]).await;
+        let llm = serve(vec![ANSWER, ANSWER]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+
+        tokio::join!(
+            app.handle(group_message("Трохиме, ти тут?")),
+            app.handle(from(6, "Трохим, а я?", "")),
+        );
+
+        assert_eq!(telegram.requests().len(), 2);
+        let asked = [asked(&llm, 0), asked(&llm, 1)];
+        // Each is asked about its own message, whatever was written after it.
+        assert!(
+            asked[0].contains("на повідомлення «Ann: Трохиме, ти тут?»"),
+            "{}",
+            asked[0]
+        );
+        assert!(
+            asked[1].contains("на повідомлення «Bob: Трохим, а я?»"),
+            "{}",
+            asked[1]
+        );
+        // The second answer is written once the first is said.
+        assert!(asked[1].contains("Трохим: Шо треба?"), "{}", asked[1]);
     }
 
     #[tokio::test]
