@@ -68,7 +68,9 @@ to 4000 characters, as a reply to the message that called him. Every `@` in it
 is followed by a zero-width space, so that a username he writes tags nobody.
 
 **Limits.** One answer at a time per chat: a call that arrives while he is
-answering is dropped. One call per person per 5 seconds. A request times out
+answering is dropped. One call per person per 5 seconds. All chats together get at
+most 200 answers an hour (added after review: the per-chat limits alone leave
+the bill open when many groups call him). A request times out
 after 40 seconds. While he thinks the chat shows "typing". On any failure he
 stays silent and the error is logged. When the model declines, he says a fixed
 line in character.

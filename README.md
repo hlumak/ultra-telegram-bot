@@ -126,7 +126,8 @@ admin rights in the group, or privacy mode turned off.
 
 Every answer is a request to Anthropic's API, paid from the key's account. To
 keep that in hand he gives one answer at a time per group and answers the same
-person at most once in five seconds; calls in between are dropped.
+person at most once in five seconds; calls in between are dropped. All the
+groups together get at most 200 answers an hour.
 
 He remembers the last 30 text messages of each group, up to 500 characters of
 each, in memory only: a restart clears it, and nothing is written to the
