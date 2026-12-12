@@ -99,9 +99,8 @@ pub async fn membership(app: &App, update: &ChatMemberUpdated) -> Result<()> {
     Ok(())
 }
 
-/// The buttons the owner decides with. `origin` says where they are shown:
-/// `ask` under a request, `panel` in the panel.
-pub fn decision_buttons(origin: &str, access: &Access) -> Vec<InlineKeyboardButton> {
+/// The buttons under a request, which the owner decides with.
+pub fn decision_buttons(access: &Access) -> Vec<InlineKeyboardButton> {
     let chat_id = access.chat_id;
     let deny = if access.is_group() {
         texts::DENY_AND_LEAVE_BUTTON
@@ -111,12 +110,12 @@ pub fn decision_buttons(origin: &str, access: &Access) -> Vec<InlineKeyboardButt
     vec![
         InlineKeyboardButton::builder()
             .text(texts::ALLOW_BUTTON)
-            .callback_data(format!("{origin}:allow:{chat_id}"))
+            .callback_data(format!("ask:allow:{chat_id}"))
             .style(ButtonStyle::Success)
             .build(),
         InlineKeyboardButton::builder()
             .text(deny)
-            .callback_data(format!("{origin}:deny:{chat_id}"))
+            .callback_data(format!("ask:deny:{chat_id}"))
             .style(ButtonStyle::Danger)
             .build(),
     ]
@@ -131,12 +130,10 @@ pub enum Action {
     Remove,
 }
 
-/// A press of one of the owner's buttons, as its data spells it:
-/// `<ask|panel>:<allow|deny|remove>:<chat id>`.
+/// A press of a button under a request, as its data spells it:
+/// `ask:<allow|deny>:<chat id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Press {
-    /// Whether the button is in the panel, not under a request.
-    pub from_panel: bool,
     pub action: Action,
     pub chat_id: i64,
 }
@@ -144,23 +141,16 @@ pub struct Press {
 impl Press {
     pub fn parse(data: &str) -> Option<Self> {
         let mut parts = data.split(':');
-        let from_panel = match parts.next()? {
-            "ask" => false,
-            "panel" => true,
-            _ => return None,
-        };
+        if parts.next()? != "ask" {
+            return None;
+        }
         let action = match parts.next()? {
             "allow" => Action::Allow,
             "deny" => Action::Deny,
-            "remove" => Action::Remove,
             _ => return None,
         };
         let chat_id = parts.next()?.parse().ok()?;
-        parts.next().is_none().then_some(Self {
-            from_panel,
-            action,
-            chat_id,
-        })
+        parts.next().is_none().then_some(Self { action, chat_id })
     }
 }
 
@@ -179,19 +169,23 @@ pub async fn serves(app: &App, chat_id: i64, user_id: u64) -> Result<bool> {
     Ok(access.is_some_and(|access| access.status == Status::Allowed))
 }
 
-/// Carries out a press of the owner. Returns the chat as it stood before
+/// Carries out what the owner pressed. Returns the chat as it stood before
 /// the press, or `None` when the press changed nothing: it was not the
 /// owner's, or the chat is no longer on the list.
-pub async fn decide(app: &App, query: &CallbackQuery, press: Press) -> Result<Option<Access>> {
+pub async fn decide(
+    app: &App,
+    query: &CallbackQuery,
+    action: Action,
+    chat_id: i64,
+) -> Result<Option<Access>> {
     if !is_owner(app, query.from.id) {
         return Ok(None);
     }
-    let chat_id = press.chat_id;
     let Some(access) = app.store.access(chat_id).await? else {
         return Ok(None);
     };
 
-    match (press.action, access.is_group()) {
+    match (action, access.is_group()) {
         (Action::Allow, group) => {
             app.store.set_access(chat_id, Status::Allowed).await?;
             // A person was told to wait for this; a group was told nothing.
@@ -218,13 +212,13 @@ pub async fn decide(app: &App, query: &CallbackQuery, press: Press) -> Result<Op
             app.store.forget_access(chat_id).await?;
         }
     }
-    info!(chat = chat_id, action = ?press.action, "the owner decided");
+    info!(chat = chat_id, ?action, "the owner decided");
     Ok(Some(access))
 }
 
 /// A press under a request: carries it out and turns the request into its outcome.
 pub async fn answer_request(app: &App, query: &CallbackQuery, press: Press) -> Result<()> {
-    let Some(access) = decide(app, query, press).await? else {
+    let Some(access) = decide(app, query, press.action, press.chat_id).await? else {
         let stale = is_owner(app, query.from.id).then_some(texts::STALE_REQUEST);
         return acknowledge(app, query, stale).await;
     };
@@ -298,7 +292,7 @@ async fn ask_owner(app: &App, admin_id: u64, message: &Message, title: &str) {
     }
 
     let keyboard = InlineKeyboardMarkup::builder()
-        .inline_keyboard(vec![decision_buttons("ask", &access)])
+        .inline_keyboard(vec![decision_buttons(&access)])
         .build();
     let params = SendMessageParams::builder()
         .chat_id(i64::try_from(admin_id).unwrap_or_default())
@@ -699,7 +693,6 @@ mod tests {
         assert_eq!(
             Press::parse("ask:allow:-100"),
             Some(Press {
-                from_panel: false,
                 action: Action::Allow,
                 chat_id: -100
             })
@@ -707,20 +700,14 @@ mod tests {
         assert_eq!(
             Press::parse("ask:deny:5"),
             Some(Press {
-                from_panel: false,
                 action: Action::Deny,
                 chat_id: 5
             })
         );
-        assert_eq!(
-            Press::parse("panel:remove:5"),
-            Some(Press {
-                from_panel: true,
-                action: Action::Remove,
-                chat_id: 5
-            })
-        );
         for data in [
+            "panel:remove:5",
+            "ask:remove:5",
+            "adm:allow:5:p:0",
             "remove",
             "ask:allow",
             "ask:allow:x",

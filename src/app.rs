@@ -12,6 +12,7 @@ use crate::command::Command;
 use crate::downloader::Downloader;
 use crate::games;
 use crate::handlers::access::Press;
+use crate::handlers::admin_screens::Tap;
 use crate::handlers::{about, access, admin, convert, download, keyboard, quote, random, tag};
 use crate::media_links;
 use crate::members::Members;
@@ -101,18 +102,25 @@ impl App {
     }
 
     async fn route_press(&self, query: &CallbackQuery) -> Result<()> {
-        match query.data.as_deref().and_then(Press::parse) {
-            Some(press) if press.from_panel => admin::press(self, query, press).await,
-            Some(press) => access::answer_request(self, query, press).await,
-            None => {
-                let chat_id = access::message_of(query).map(|(chat_id, _)| chat_id);
-                match chat_id {
-                    Some(chat_id) if !access::serves(self, chat_id, query.from.id).await? => {
-                        access::acknowledge(self, query, None).await
-                    }
-                    _ => convert::remove(self, query).await,
-                }
+        let data = query.data.as_deref().unwrap_or_default();
+        // The panel of the version before the menu: its buttons lead to the menu.
+        if data.starts_with("panel:") {
+            return admin::tap(self, query, Tap::Home).await;
+        }
+        if let Some(tap) = Tap::parse(data) {
+            return admin::tap(self, query, tap).await;
+        }
+        if let Some(press) = Press::parse(data) {
+            return access::answer_request(self, query, press).await;
+        }
+
+        // What is left is the button that removes an answer of the bot.
+        let chat_id = access::message_of(query).map(|(chat_id, _)| chat_id);
+        match chat_id {
+            Some(chat_id) if !access::serves(self, chat_id, query.from.id).await? => {
+                access::acknowledge(self, query, None).await
             }
+            _ => convert::remove(self, query).await,
         }
     }
 

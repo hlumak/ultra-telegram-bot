@@ -3,6 +3,7 @@
 pub mod about;
 pub mod access;
 pub mod admin;
+pub mod admin_screens;
 pub mod convert;
 pub mod download;
 pub mod keyboard;

@@ -104,13 +104,11 @@ pub const DENIED_VERDICT: &str = "🚫 Відхилено: {title}";
 pub const STALE_REQUEST: &str = "Цей запит уже неактуальний.";
 
 /// HTML.
-pub const PANEL_TITLE: &str = "🔐 <b>Доступ до бота</b>";
-pub const PANEL_EMPTY: &str = "Поки що нікого немає: щойно хтось додасть бота до групи \
-або напише йому, запит з’явиться тут.";
-pub const PANEL_PENDING: &str = "⏳ Чекають на рішення";
-pub const PANEL_GROUPS: &str = "👥 Групи";
-pub const PANEL_PEOPLE: &str = "👤 Люди";
-pub const PANEL_DENIED: &str = "🚫 Відхилені";
-/// `{count}` is how many more there are.
-pub const PANEL_MORE: &str = "…і ще {count}";
-pub const REMOVED: &str = "Прибрано.";
+pub const PANEL_TITLE: &str = "🔐 <b>Адмін-панель</b>";
+pub const MENU_PENDING: &str = "⏳ Запити";
+pub const MENU_GROUPS: &str = "👥 Групи";
+pub const MENU_PEOPLE: &str = "👤 Люди";
+pub const MENU_DENIED: &str = "🚫 Відхилені";
+pub const MENU_STATUS: &str = "ℹ️ Стан бота";
+pub const BACK_TO_MENU: &str = "⬅ Меню";
+pub const SECTION_EMPTY: &str = "Тут поки порожньо.";
