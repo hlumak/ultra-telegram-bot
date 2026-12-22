@@ -393,6 +393,123 @@ async fn a_server_started_again_goes_on_with_the_game() {
 }
 
 #[tokio::test]
+async fn everybody_at_the_table_hears_the_chat() {
+    let (server, _bot, _games) = server().await;
+    let (mut ann, _) = Page::enter(&server, "1:Ann").await;
+    // Nobody has said anything yet, and the page is told so right away.
+    let nothing = json!({"type": "chat", "all": true, "lines": []});
+    assert_eq!(ann.next().await.unwrap(), nothing);
+    let (mut bob, _) = Page::enter(&server, "2:Bob").await;
+    ann.sees(seats(2)).await;
+    ann.say(json!({"type": "say", "text": "  Ну\nщо, "})).await;
+    let first = json!({"id": 1, "name": "Ann", "text": "Ну що,"});
+    let news = json!({"type": "chat", "all": false, "lines": [first]});
+    // The one who said it hears it as well.
+    assert_eq!(ann.hears("chat").await, news);
+    assert_eq!(bob.hears("chat").await, nothing);
+    assert_eq!(bob.hears("chat").await, news);
+
+    // In the middle of a game as well, and from those who only watch.
+    ann.say(json!({"type": "start"})).await;
+    let (mut cat, _) = Page::enter(&server, "3:Cat").await;
+    assert_eq!(cat.hears("chat").await["lines"], json!([first]));
+    assert_eq!(cat.sees(playing).await["playing"], false);
+    cat.say(json!({"type": "say", "text": "почали?"})).await;
+    let second = json!({"id": 3, "name": "Cat", "text": "почали?"});
+    for page in [&mut ann, &mut bob, &mut cat] {
+        assert_eq!(page.hears("chat").await["lines"], json!([second]));
+    }
+    let (mut dan, _) = Page::enter(&server, "4:Dan").await;
+    let kept = dan.hears("chat").await;
+    assert_eq!(
+        (&kept["all"], &kept["lines"]),
+        (&json!(true), &json!([first, second]))
+    );
+}
+
+#[tokio::test]
+async fn who_says_too_much_is_told_so_on_every_page_of_theirs() {
+    let (server, _bot, _games) = server().await;
+    let (mut one, _) = Page::enter(&server, "1:Ann").await;
+    let (mut other, _) = Page::enter(&server, "1:Ann").await;
+    one.say(json!({"type": "say", "text": " \n "})).await;
+    for turn in 0..5 {
+        let page = if turn % 2 == 0 { &mut one } else { &mut other };
+        page.say(json!({"type": "say", "text": "hey"})).await;
+    }
+    for page in [&mut one, &mut other] {
+        for _ in 0..5 {
+            while page.hears("chat").await["all"] == true {}
+        }
+    }
+    for page in [&mut other, &mut one] {
+        page.say(json!({"type": "say", "text": "hey"})).await;
+        assert_eq!(page.hears("nope").await["reason"], "too_fast");
+    }
+    let (mut bob, _) = Page::enter(&server, "2:Bob").await;
+    let kept = bob.hears("chat").await["lines"].clone();
+    assert_eq!(kept.as_array().unwrap().len(), 5);
+    bob.say(json!({"type": "say", "text": "hey"})).await;
+    assert_eq!(bob.hears("chat").await["lines"][0]["id"], 2);
+}
+
+#[tokio::test]
+async fn the_history_is_saved_with_the_game_and_the_chat_is_not() {
+    let (server, bot, games) = server().await;
+    let [(mut ann, ann_key, ann_sees), (mut bob, _, _)] = game(&server).await;
+    let file = games.path().join(format!("{CODE}.json"));
+    let first = if ann_sees["turn"] == 1 {
+        &mut ann
+    } else {
+        &mut bob
+    };
+    first
+        .say(json!({"type": "draw", "step": ann_sees["step"]}))
+        .await;
+    let drew = |table: &Value| table["events"][0]["what"] == "drew";
+    let moment = ann.sees(drew).await["moment"].clone();
+    bob.sees(drew).await;
+
+    // Neither the chat nor the history is news about the game: the file is
+    // left alone, and nobody is shown the table.
+    let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    bob.say(json!({"type": "say", "text": "таємниця"})).await;
+    for page in [&mut ann, &mut bob] {
+        let told = page.next().await.unwrap();
+        assert_eq!(
+            (&told["type"], &told["all"]),
+            (&json!("chat"), &json!(false))
+        );
+    }
+    ann.say(json!({"type": "history"})).await;
+    let history = ann.next().await.unwrap();
+    let drew = json!({"what": "drew", "player": ann_sees["turn"], "count": 1});
+    assert_eq!(
+        history,
+        json!({"type": "history", "round": 1, "entries": [drew]})
+    );
+    ann.say(json!({"type": "history"})).await;
+    assert_eq!(ann.next().await.unwrap(), history);
+    assert_eq!(written(), before);
+
+    // The next save, after somebody comes in, holds no chat either.
+    let (mut cat, _) = Page::enter(&server, "3:Cat").await;
+    assert_eq!(cat.sees(playing).await["moment"], moment);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("Cat") && !saved.contains("таємниця"));
+    server.stop().await;
+
+    let server = Server::start(&bot, games.path()).await;
+    let mut ann = Page::open(&server).await;
+    ann.say(json!({"type": "back", "code": CODE, "key": ann_key}))
+        .await;
+    assert_eq!(ann.hears("chat").await["lines"], json!([]));
+    ann.say(json!({"type": "history"})).await;
+    assert_eq!(ann.hears("history").await, history);
+}
+
+#[tokio::test]
 async fn a_failed_report_is_repeated_with_the_latest_state() {
     let (server, bot, _games) = server().await;
     let (mut ann, _) = Page::enter(&server, "1:Ann").await;

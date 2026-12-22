@@ -3,6 +3,7 @@
 
 mod bot;
 pub mod cards;
+mod chat;
 pub mod config;
 mod files;
 mod room;
