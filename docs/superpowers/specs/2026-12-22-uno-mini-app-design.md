@@ -260,14 +260,14 @@ in Ukrainian, in the tone of `src/texts.rs`.
   Wild asks for the colour first. While others play, the whole hand is a little
   grey, lighter than a dimmed card, so that one can still plan.
 - Colours are told apart by a mark as well, not by colour alone. A Wild on the
-  pile is painted in the colour chosen, with its mark large, and a colour that is
-  named has its mark beside it.
+  pile is painted in the colour chosen, with its mark large and a small flower of
+  all four in the corner, and a colour that is named has its mark beside it.
 - Whose turn it is stands right under the players, so that one look tells it;
   the players asked for it there. One's own turn is on yellow, and so is the
   clock in its last 10 seconds, with one more vibration.
 - What the last move did to somebody hangs on them until the next one: `+4` for
   cards taken because of a card or for being caught, the sign for a missed turn.
-- Large arrows on the cloth show the direction of play; when it changes, the
+- Four large arrows on the cloth show the direction of play; when it changes, the
   cloth turns an eighth of a turn the new way.
 - What has just happened stands on strips of light paper above the hand; what
   concerns the person themself is on yellow ones.

@@ -48,6 +48,8 @@ export function face({ color, face: value }, chosen = null) {
   if (corner) picture.append(text(corner, 15, 39, corner.length > 1 ? 23 : 28, 'corner'));
   if (value === 'skip' || value === 'reverse') picture.append(use(`sign-${value}`, 27, 29, 23));
   if (color) picture.append(use(`mark-${color}`, 27, 57, 22));
+  // That it was a wild one stays to be seen, on paper of its own: a petal has the chosen colour too.
+  if (painted) picture.append(svg('circle', { class: 'paper', cx: 79, cy: 129, r: 15 }), flower(79, 129, 27));
 
   switch (value) {
     case 'skip':
@@ -55,10 +57,10 @@ export function face({ color, face: value }, chosen = null) {
       picture.append(use(`sign-${value}`, 58, 101, 56));
       break;
     case 'wild':
-      picture.append(painted ? use(`mark-${painted}`, 50, 75, 66) : flower(50, 75, 78));
+      picture.append(painted ? use(`mark-${painted}`, 50, 72, 66) : flower(50, 75, 78));
       break;
     case 'wild4':
-      picture.append(painted ? use(`mark-${painted}`, 50, 92, 62) : flower(50, 91, 74));
+      picture.append(painted ? use(`mark-${painted}`, 50, 82, 58) : flower(50, 91, 74));
       break;
     default:
       picture.append(text(corner, 56, 124, corner.length > 1 ? 46 : 68, 'middle'));
@@ -93,12 +95,12 @@ export function doily(color, way = 0) {
   const holes = [
     ...around(16, () => svg('circle', { cx: 0, cy: -91, r: 5 })),
     ...around(8, (place) => use(`mark-${color ?? COLORS[place % 4]}`, 0, -66, 22), 0.5),
-    ...(way ? [] : around(8, () => svg('path', { d: 'M0 -76L6 -65L0 -54L-6 -65z' }))),
+    ...around(way ? 4 : 8, () => svg('path', { d: 'M0 -76L6 -65L0 -54L-6 -65z' })),
     ...around(24, () => svg('path', { d: 'M0 -48L2.600 -42L0 -36L-2.600 -42z' })),
   ];
 
-  const arrows = way ? around(8, () =>
-    svg('path', { transform: `translate(0 -72) scale(${way} 1)`, d: 'M-12 -13L1 -13L12 0L1 13L-12 13L-2 0z' })) : [];
+  const arrows = way ? around(4, () =>
+    svg('path', { transform: `translate(0 -72) scale(${way} 1)`, d: 'M-12 -13L1 -13L12 0L1 13L-12 13L-2 0z' }), 0.5) : [];
 
   const id = `doily-${(doilies += 1)}`;
   return svg('svg', { viewBox: '-104 -104 208 208', class: `doily paper-${color ?? 'white'}`, 'aria-hidden': 'true', focusable: 'false' },

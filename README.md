@@ -40,6 +40,7 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
     others can catch you without
   - Whoever starts the game chooses whether +2 and +4 may be passed on to the next
     player, and whether to play to the first without cards or to the last with them
+  - The table has a chat of its own, with quick words, and the history of all moves
   - The message in the group shows who sits at the table and who won
   - Off unless `UNO_APP` is set
 - **Games of chance**, typed as ordinary messages (Russian spellings work too)

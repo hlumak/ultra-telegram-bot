@@ -247,7 +247,7 @@ main > section {
     position: absolute;
     /* Over the players of the next row. */
     z-index: 1;
-    inset: auto -0.3rem -0.5rem;
+    inset: auto -0.3rem -0.65rem;
     display: flex;
     justify-content: center;
     gap: 0.15rem;

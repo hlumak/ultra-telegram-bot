@@ -230,7 +230,7 @@ function showPlayers() {
     else chip.removeAttribute('aria-current');
     const name = make('span', 'name', player.id === view.you ? 'Ви' : named(player.name));
     const count = make('span', 'count', String(player.out ? '–' : player.place ? medal(player.place) : player.cards));
-    count.append(make('span', 'unseen', ' ', player.out ? 'поза грою' : player.place ? 'місце' : 'карт у руці'));
+    count.append(make('span', 'unseen', ' ', player.out ? 'поза грою' : player.place ? 'місце' : `${cards(player.cards).split(' ')[1]} у руці`));
     chip.replaceChildren(name, count);
     if (!player.here && !player.out && !player.place) chip.append(make('span', 'afk', make('span', 'unseen', 'не на звʼязку')));
     chip.append(make('span', 'tags', ...tags(player)));
