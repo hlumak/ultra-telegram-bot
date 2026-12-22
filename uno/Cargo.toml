@@ -6,12 +6,30 @@ description = "The UNO game of the bot: a Telegram Mini App and its web server"
 publish = false
 
 [dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+dotenvy = "0.15.7"
 fastrand = "2.5"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 getrandom = "0.4.4"
+# Only for the loopback: no TLS.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1.54.1", features = ["time"] }
+tokio = { version = "1.54.1", features = ["fs", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uno-link = { path = "../uno-link" }
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio-tungstenite = "0.29"
+
+[[bin]]
+name = "ultra-uno"
+path = "src/main.rs"
 
 [lints]
 workspace = true
