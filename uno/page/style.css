@@ -197,7 +197,7 @@ main > section {
 /* The game. */
 #table {
   display: grid;
-  grid-template-rows: auto minmax(6.5rem, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(6.5rem, 1fr) auto auto;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   max-width: 60rem;
@@ -260,6 +260,29 @@ main > section {
   & li:has(.afk) .name { opacity: 0.7; }
 }
 
+/* Whose turn it is, right under the players. */
+#now {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem;
+  align-items: start;
+}
+#turn {
+  grid-column: 2;
+  justify-self: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 1.1rem;
+  line-height: 1.75rem;
+  &.mine {
+    padding: 0 0.8rem;
+    border-radius: 0.4rem;
+    background: var(--yellow);
+    color: var(--ink);
+    font: 700 1.05rem/1.75rem var(--display);
+  }
+}
 #middle {
   position: relative;
   display: grid;
@@ -289,8 +312,9 @@ main > section {
   font: 700 clamp(0.85rem, calc(var(--card) * 0.2), 1.3rem)/1.4 var(--display);
 }
 #ask {
-  position: absolute;
-  inset: 0 0 auto auto;
+  /* It hangs over the corner of the cloth, so that the line stays low. */
+  z-index: 1;
+  margin-bottom: -1rem;
   width: 2.75rem;
   border-radius: 50%;
   background: var(--plum-lit);
@@ -336,17 +360,12 @@ main > section {
 
 #panel { display: grid; gap: 0.4rem; min-width: 0; }
 #status {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
+  justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
 }
-#turn {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  &.mine { font: 700 1.15rem/1.3 var(--display); }
-}
+#role:empty { display: none; }
 #clock { font-family: var(--display); font-variant-numeric: tabular-nums; }
 #leave { padding-inline-end: 0; }
 #time {
@@ -413,7 +432,9 @@ main > section {
 
 @media (max-height: 38rem) {
   #log { min-height: 1.675rem; }
+  #turn, #turn.mine { line-height: 1.5rem; }
   #table {
+    grid-template-rows: auto auto minmax(5.6rem, 1fr) auto auto;
     --below: max(0.25rem, var(--tg-safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
     gap: 0.3rem;
   }
@@ -422,12 +443,12 @@ main > section {
 /* A phone on its side: the table to the left, the hand to the right. */
 @media (max-height: 28rem) and (min-width: 34rem) {
   #table {
-    grid-template: auto minmax(6.5rem, 1fr) auto / minmax(0, 2fr) minmax(0, 3fr);
+    grid-template: auto auto minmax(6.5rem, 1fr) auto / minmax(0, 2fr) minmax(0, 3fr);
     column-gap: 1rem;
   }
   #players { grid-column: 1 / -1; & li { display: flex; justify-content: center; gap: 0.4rem; align-items: baseline; } }
-  #panel { grid-area: 2 / 2 / 4 / 3; align-content: end; }
-  #log { grid-area: 3 / 1; }
+  #panel { grid-area: 2 / 2 / 5 / 3; align-content: end; }
+  #log { grid-area: 4 / 1; }
   #hand { max-height: 60dvh; }
 }
 

@@ -86,17 +86,20 @@
   <section id="table" hidden>
     <h1 class="unseen">Гра</h1>
     <ol id="players"></ol>
+    <div id="now">
+      <p id="turn"></p>
+      <button id="ask" type="button" data-help aria-label="Як граємо">?</button>
+    </div>
     <div id="middle">
       <div id="cloth" class="doily-place"></div>
       <button id="deck" type="button"><span id="deck-text" class="unseen">Взяти карту</span></button>
       <div id="pile" role="img"></div>
       <b id="owed" aria-hidden="true" hidden></b>
-      <button id="ask" type="button" data-help aria-label="Як граємо">?</button>
     </div>
     <div id="log" role="log"></div>
     <div id="panel">
       <div id="status">
-        <p id="turn"></p>
+        <p id="role"></p>
         <p id="clock" role="timer" aria-live="off"></p>
         <button id="leave" class="quiet-button" type="button">Вийти</button>
       </div>

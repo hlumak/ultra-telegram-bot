@@ -295,9 +295,9 @@ function showPanel() {
   const turn = $('turn');
   turn.classList.toggle('mine', own);
   const place = view.players.find(({ id }) => id === view.you)?.place;
-  const role = place ? `Ваше місце: ${medal(place).replace('.', '')}. Ходить ` : view.playing ? 'Ходить ' : 'Ви дивитеся. Ходить ';
   if (own) turn.textContent = view.owed ? `Вам +${view.owed}` : 'Ваш хід';
-  else turn.replaceChildren(role, named(nameOf(view.turn)));
+  else turn.replaceChildren('Ходить ', named(nameOf(view.turn)));
+  $('role').textContent = place ? `Ваше місце: ${medal(place).replace('.', '')}` : view.playing ? '' : 'Ви дивитеся';
 
   $('leave').hidden = !view.playing;
   $('join').hidden = !view.may_join;

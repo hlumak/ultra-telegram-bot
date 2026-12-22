@@ -226,8 +226,10 @@ in Ukrainian, in the tone of `src/texts.rs`.
 
 ```
  Оля 5   ▶ Макс 2   Іра 7
+         Макс's turn
       [deck]  [ 7 ]   ● red
-        your turn · 0:42
+     what has just happened
+ 0:42                  leave
  [3] [7] [⊘] [+2] [★]   УНО!
 ```
 
@@ -236,6 +238,8 @@ in Ukrainian, in the tone of `src/texts.rs`.
 - Cards that can be played stand out, the rest are dimmed; a tap plays one. A
   Wild asks for the colour first.
 - Colours are told apart by a mark as well, not by colour alone.
+- Whose turn it is stands right under the players, so that one look tells it;
+  the players asked for it there. One's own turn is on yellow.
 - What has just happened stands on strips of light paper above the hand; what
   concerns the person themself is on yellow ones.
 - What is due stands on the pile as a number, and those who are done have their
