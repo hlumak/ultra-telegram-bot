@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use uno_link::{BOT_ADDRESS, WEB_ADDRESS, check_secret, loopback};
 
-use crate::llm;
+use crate::{ears, llm};
 
 pub struct Config {
     pub bot_token: String,
@@ -31,6 +31,8 @@ pub struct Config {
     pub admin_id: Option<u64>,
     /// `None` when `LLM_API_KEY` is absent: Трохим then does not exist.
     pub llm: Option<LlmConfig>,
+    /// `None` when `STT_API_KEY` is absent: Трохим then hears no voice messages.
+    pub stt: Option<SttConfig>,
     /// `None` when `UNO_APP` is absent: there is no game then.
     pub uno: Option<UnoConfig>,
 }
@@ -53,6 +55,14 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     /// Where the Messages API is, without a trailing slash.
+    pub api_url: String,
+}
+
+/// The service that turns voice messages into text and how to reach it.
+pub struct SttConfig {
+    pub api_key: String,
+    pub model: String,
+    /// Where the transcription API is, without a trailing slash.
     pub api_url: String,
 }
 
@@ -106,6 +116,18 @@ impl Config {
             ),
         });
 
+        let stt = get("STT_API_KEY").map(|key| SttConfig {
+            api_key: key.trim().to_owned(),
+            model: get("STT_MODEL").map_or_else(
+                || ears::DEFAULT_MODEL.to_owned(),
+                |model| model.trim().to_owned(),
+            ),
+            api_url: get("STT_API_URL").map_or_else(
+                || ears::GROQ.to_owned(),
+                |url| url.trim().trim_end_matches('/').to_owned(),
+            ),
+        });
+
         let uno = get("UNO_APP").map(|app| uno(app.trim(), get)).transpose()?;
 
         Ok(Self {
@@ -121,6 +143,7 @@ impl Config {
             music_proxy: get("MUSIC_PROXY").map(|proxy| proxy.trim().to_owned()),
             admin_id,
             llm,
+            stt,
             uno,
         })
     }
@@ -186,6 +209,7 @@ mod tests {
         assert!(config.music_proxy.is_none());
         assert!(config.admin_id.is_none());
         assert!(config.llm.is_none());
+        assert!(config.stt.is_none());
     }
 
     #[test]
@@ -275,6 +299,42 @@ mod tests {
         let llm = config.llm.unwrap();
         assert_eq!(llm.model, "claude-opus-5-5");
         assert_eq!(llm.api_url, "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn without_a_key_he_hears_nothing() {
+        assert!(config(&[("BOT_TOKEN", "1:a")]).unwrap().stt.is_none());
+        // Neither a model nor the key of the model that speaks is enough.
+        let config = config(&[
+            ("BOT_TOKEN", "1:a"),
+            ("STT_MODEL", "whisper-large-v3-turbo"),
+            ("LLM_API_KEY", "sk-1"),
+        ])
+        .unwrap();
+        assert!(config.stt.is_none());
+    }
+
+    #[test]
+    fn a_key_alone_takes_the_default_ears() {
+        let config = config(&[("BOT_TOKEN", "1:a"), ("STT_API_KEY", " gsk-1 ")]).unwrap();
+        let stt = config.stt.unwrap();
+        assert_eq!(stt.api_key, "gsk-1");
+        assert_eq!(stt.model, "whisper-large-v3");
+        assert_eq!(stt.api_url, "https://api.groq.com/openai/v1");
+    }
+
+    #[test]
+    fn the_model_that_listens_and_its_address_can_be_set() {
+        let config = config(&[
+            ("BOT_TOKEN", "1:a"),
+            ("STT_API_KEY", "gsk-1"),
+            ("STT_MODEL", " whisper-large-v3-turbo "),
+            ("STT_API_URL", " http://127.0.0.1:9000/v1/ "),
+        ])
+        .unwrap();
+        let stt = config.stt.unwrap();
+        assert_eq!(stt.model, "whisper-large-v3-turbo");
+        assert_eq!(stt.api_url, "http://127.0.0.1:9000/v1");
     }
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";

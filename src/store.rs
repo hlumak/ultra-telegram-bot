@@ -35,6 +35,11 @@ const SCHEMA: &str = "
         status     TEXT    NOT NULL,
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
+    CREATE TABLE IF NOT EXISTS talk_answers (
+        chat_id    INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS uno_tables (
         chat_id    INTEGER PRIMARY KEY,
         code       TEXT    NOT NULL UNIQUE,
@@ -314,6 +319,33 @@ impl Store {
     }
 }
 
+/// Which messages of the bot are Трохим's answers: only their ids, not a word
+/// of what they say.
+impl Store {
+    /// Remembers that the message `message_id` of the chat is his answer.
+    pub async fn add_answer(&self, chat_id: i64, message_id: i32) -> Result<()> {
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO talk_answers (chat_id, message_id) VALUES (?1, ?2)",
+                params![chat_id, message_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Whether the message `message_id` of the chat is one of his answers.
+    pub async fn is_answer(&self, chat_id: i64, message_id: i32) -> Result<bool> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT 1 FROM talk_answers WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id, message_id],
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+}
+
 /// The access list: who may use the bot.
 impl Store {
     /// Where the chat stands, or `None` if it never asked.
@@ -542,6 +574,19 @@ mod tests {
             text: text.to_owned(),
             entities: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn his_answers_are_told_from_other_messages_of_their_chat() {
+        let store = Store::open(":memory:").await.unwrap();
+        assert!(!store.is_answer(-100, 9).await.unwrap());
+
+        store.add_answer(-100, 9).await.unwrap();
+        store.add_answer(-100, 9).await.unwrap();
+
+        assert!(store.is_answer(-100, 9).await.unwrap());
+        assert!(!store.is_answer(-100, 8).await.unwrap());
+        assert!(!store.is_answer(-200, 9).await.unwrap());
     }
 
     #[tokio::test]

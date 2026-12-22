@@ -9,7 +9,8 @@ use crate::handlers::about;
 use crate::mentions;
 use crate::tag_message::TagMessage;
 use crate::telegram::{
-    Target, is_forbidden, is_group, reply_with_link_button, send_html, send_text, start_link,
+    Target, is_forbidden, is_group, reply_text, reply_with_link_button, send_html, send_text,
+    start_link,
 };
 use crate::texts;
 
@@ -92,6 +93,11 @@ pub async fn start_setup(app: &App, message: &Message) -> Result<()> {
         return save(app, source, target.chat_id, target).await;
     }
 
+    // Whoever writes as the group cannot be written to: Telegram hides who it is.
+    if message.sender_chat.is_some() {
+        return Ok(reply_text(&app.bot, message, texts::TAG_SETUP_ANONYMOUS).await?);
+    }
+
     let user_id = message
         .from
         .as_ref()
@@ -168,4 +174,36 @@ async fn save(app: &App, source: &Message, group_chat_id: i64, reply_to: Target)
 
     info!(chat = group_chat_id, "tag message updated");
     Ok(send_text(&app.bot, reply_to, texts::TAG_MESSAGE_UPDATED).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use frankenstein::types::Message;
+
+    use crate::testing::{SENT, app, body, serve};
+    use crate::texts;
+
+    #[tokio::test]
+    async fn an_admin_who_writes_as_the_group_is_told_how_to_set_the_message() {
+        let telegram = serve(vec![SENT]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+        let message: Message = serde_json::from_str(
+            r#"{"message_id":7,"date":1700000000,
+                "chat":{"id":-100,"type":"supergroup","title":"Group"},
+                "sender_chat":{"id":-100,"type":"supergroup","title":"Group"},
+                "from":{"id":1087968824,"is_bot":true,"first_name":"Group",
+                    "username":"GroupAnonymousBot"},
+                "text":"/set_tag_msg"}"#,
+        )
+        .unwrap();
+
+        app.handle(message).await;
+
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(body(&requests[0])["chat_id"], -100);
+        assert_eq!(body(&requests[0])["text"], texts::TAG_SETUP_ANONYMOUS);
+        assert!(app.pending_tag_setups().is_empty());
+    }
 }

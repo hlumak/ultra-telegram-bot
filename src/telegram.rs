@@ -2,10 +2,12 @@
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, Result};
 use async_trait::async_trait;
-use frankenstein::methods::{SendChatActionParams, SendMessageParams};
+use frankenstein::methods::{GetFileParams, SendChatActionParams, SendMessageParams};
 use frankenstein::types::{
     ChatAction, ChatType, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message,
     MessageEntity, ReplyMarkup, ReplyParameters,
@@ -16,6 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
+use tracing::debug;
 
 /// How much of a file is read and sent at a time. Every piece costs a trip to
 /// a helper thread, so small pieces make an upload needlessly expensive.
@@ -289,6 +292,33 @@ pub async fn reply_with_link_button(
     bot.send_message(&params).await.map(drop)
 }
 
+/// What Telegram keeps under `file_id`. `None` if it cannot be had within
+/// `timeout`.
+pub async fn fetch(bot: &Bot, file_id: &str, timeout: Duration) -> Option<Arc<[u8]>> {
+    match tokio::time::timeout(timeout, download(bot, file_id)).await {
+        Ok(Ok(bytes)) => return Some(bytes),
+        Ok(Err(error)) => debug!(file_id, "file not fetched: {error:#}"),
+        Err(_) => debug!(file_id, "file not fetched in {timeout:?}"),
+    }
+    None
+}
+
+/// Asks Telegram where the file is and gets it from there.
+async fn download(bot: &Bot, file_id: &str) -> Result<Arc<[u8]>> {
+    let params = GetFileParams::builder().file_id(file_id).build();
+    let file = bot.get_file(&params).await?.result;
+    let path = file
+        .file_path
+        .context("Telegram does not say where it is")?;
+    let content = async {
+        let response = bot.http().get(bot.file_url(&path)).send().await?;
+        response.error_for_status()?.bytes().await
+    };
+    // The address holds the token of the bot, and the error goes to the log.
+    let content = content.await.map_err(reqwest::Error::without_url)?;
+    Ok(Arc::from(&content[..]))
+}
+
 /// Reply parameters that quote `message`, or fall back to a plain message if it is gone.
 pub fn reply_to(message: &Message) -> ReplyParameters {
     ReplyParameters::builder()
@@ -310,13 +340,47 @@ pub fn is_forbidden(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use frankenstein::AsyncTelegramApi;
     use frankenstein::methods::SendVideoParams;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+    use tracing::Level;
 
-    use super::{Bot, UPLOAD_CHUNK, is_forbidden, start_link};
+    use super::{Bot, UPLOAD_CHUNK, fetch, is_forbidden, start_link};
+    use crate::testing::{body, serve};
+
+    const FILE: (u16, &str) = (
+        200,
+        r#"{"ok":true,"result":{"file_id":"cat","file_unique_id":"c","file_path":"photos/cat.jpg"}}"#,
+    );
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Where the log goes for the test to read it.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        /// What was logged so far.
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
 
     /// A Bot API that answers one request with `status` and `reply`, and
     /// hands back what it was sent.
@@ -417,6 +481,67 @@ mod tests {
         let error = bot.send_video(&params).await.unwrap_err();
         assert!(is_forbidden(&error), "{error}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_is_fetched_from_where_telegram_says_it_is() {
+        let telegram = serve(vec![FILE, (200, "a cat")]).await;
+        let bot = Bot::new(format!("{}/bot1:test", telegram.url));
+
+        let cat = fetch(&bot, "cat", PATIENCE).await;
+
+        assert_eq!(cat.as_deref(), Some(&b"a cat"[..]));
+        let requests = telegram.requests();
+        assert!(requests[0].starts_with("POST /bot1:test/getFile HTTP/1.1\r\n"));
+        assert_eq!(body(&requests[0])["file_id"], "cat");
+        assert!(requests[1].starts_with("GET /file/bot1:test/photos/cat.jpg HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_fetched_is_logged_without_the_token_of_the_bot() {
+        const REFUSED: (u16, &str) = (
+            400,
+            r#"{"ok":false,"error_code":400,"description":"Bad Request: file is too big"}"#,
+        );
+        const GONE: (u16, &str) = (404, "no such file");
+
+        // Refused by the API, gone from the server, and nobody there: first
+        // for the file itself, then for the question where it is.
+        for replies in [vec![REFUSED], vec![FILE, GONE], vec![FILE], vec![]] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let telegram = serve(replies.clone()).await;
+            let bot = Bot::new(format!("{}/bot1:test", telegram.url));
+
+            assert_eq!(fetch(&bot, "cat", PATIENCE).await, None);
+
+            let ours: Vec<String> = (log.text().lines())
+                .filter(|line| line.contains("file not fetched"))
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(ours.len(), 1, "{replies:?}: {}", log.text());
+            assert!(!ours[0].contains("1:test"), "{}", ours[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_does_not_come_in_time_is_given_up_on() {
+        // Takes the connection and says nothing.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bot = Bot::new(format!(
+            "http://{}/bot1:test",
+            listener.local_addr().unwrap()
+        ));
+
+        let fetched = fetch(&bot, "cat", Duration::from_millis(50));
+        let fetched = tokio::time::timeout(PATIENCE, fetched).await;
+
+        assert_eq!(fetched, Ok(None));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use frankenstein::AsyncTelegramApi;
 use frankenstein::input_file::FileUpload;
 use frankenstein::methods::{
     AddStickerToSetParams, CreateNewStickerSetParams, DeleteStickerFromSetParams, GetChatParams,
-    GetCustomEmojiStickersParams, GetFileParams, GetUserProfilePhotosParams, SendStickerParams,
+    GetCustomEmojiStickersParams, GetUserProfilePhotosParams, SendStickerParams,
 };
 use frankenstein::stickers::{InputSticker, Sticker, StickerFormat};
 use frankenstein::types::{Chat, ChatType, Message, MessageOrigin, PhotoSize, User};
@@ -20,7 +20,7 @@ use crate::app::App;
 use crate::handlers::download::text_of;
 use crate::quote::{self, Author, Content, Icon, Image, Quote, Status};
 use crate::store::Pack;
-use crate::telegram::{Target, is_group, reply_html, reply_text, reply_to};
+use crate::telegram::{Target, fetch, is_group, reply_html, reply_text, reply_to};
 use crate::texts;
 
 /// The most messages one sticker holds.
@@ -235,7 +235,7 @@ async fn with_looks(app: &App, messages: Vec<(i32, Said)>) -> Vec<Quote> {
         };
         // A picture that cannot be had stays empty, and its label is drawn.
         let content = match &said.picture {
-            Some(picture) => match file(app, picture).await {
+            Some(picture) => match fetch(&app.bot, picture, PHOTO_TIMEOUT).await {
                 Some(bytes) => said.content.with_image(bytes),
                 None => said.content,
             },
@@ -288,7 +288,7 @@ async fn status(app: &App, user: u64) -> Option<Status> {
         emoji.file_id
     };
     Some(Status {
-        image: file(app, &picture).await?,
+        image: fetch(&app.bot, &picture, PHOTO_TIMEOUT).await?,
         tinted: emoji.needs_repainting == Some(true),
     })
 }
@@ -309,31 +309,7 @@ async fn photo(app: &App, user: u64) -> Option<Arc<[u8]>> {
     };
     // The sizes of a photo come smallest first.
     let smallest = photos.first()?.first()?;
-    file(app, &smallest.file_id).await
-}
-
-/// What Telegram keeps under `file_id`. `None` if it cannot be had in time.
-async fn file(app: &App, file_id: &str) -> Option<Arc<[u8]>> {
-    let params = GetFileParams::builder().file_id(file_id).build();
-    let path = app.bot.get_file(&params).await.ok()?.result.file_path?;
-    let fetched = async {
-        let response = app
-            .bot
-            .http()
-            .get(app.bot.file_url(&path))
-            .timeout(PHOTO_TIMEOUT)
-            .send()
-            .await?
-            .error_for_status()?;
-        response.bytes().await
-    };
-    match fetched.await {
-        Ok(bytes) => Some(Arc::from(&bytes[..])),
-        Err(error) => {
-            debug!(file_id, "file not fetched: {error}");
-            None
-        }
-    }
+    fetch(&app.bot, &smallest.file_id, PHOTO_TIMEOUT).await
 }
 
 /// Draws the sticker and sends it in answer to `message`.

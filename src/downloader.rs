@@ -447,6 +447,19 @@ impl Downloader {
         arguments
     }
 
+    /// The bot's own `ffmpeg`. `None` if it could not be installed.
+    pub fn ffmpeg(&self) -> Option<&Path> {
+        self.ffmpeg.as_deref()
+    }
+
+    /// The same downloader with the `ffmpeg` at `path`, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_ffmpeg(mut self, path: PathBuf) -> Self {
+        self.ffmpeg = Some(path);
+        self
+    }
+
     /// A downloader whose tools are missing, for tests: whatever it is asked
     /// to fetch fails.
     #[cfg(test)]

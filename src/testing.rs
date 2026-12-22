@@ -1,6 +1,7 @@
 //! What the tests share: a scripted HTTP server that stands in for Telegram
 //! and for the rates service, and a bot wired to it.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 use crate::app::App;
 use crate::config::UnoConfig;
+use crate::ears::Ears;
 use crate::handlers::uno::Uno;
 use crate::llm::Llm;
 use crate::rates::Rates;
@@ -70,6 +73,23 @@ pub async fn app_that_talks(telegram: &Server, rates: &Server, llm: &Server) -> 
         "claude-haiku-5-5".to_owned(),
     );
     (app.talking_through(Some(llm)), dir)
+}
+
+/// The bot of `app_that_talks` whose Трохим hears speech through the service at `stt`.
+pub async fn app_that_hears(
+    telegram: &Server,
+    rates: &Server,
+    llm: &Server,
+    stt: &Server,
+) -> (App, TempDir) {
+    let (app, dir) = app_that_talks(telegram, rates, llm).await;
+    let ears = Ears::new(
+        app.bot.http(),
+        stt.url.clone(),
+        "gsk-test".to_owned(),
+        "whisper-large-v3".to_owned(),
+    );
+    (app.hearing_through(Some(ears)), dir)
 }
 
 /// What the bot of `app_with_uno` and its web server know each other by.
@@ -178,27 +198,52 @@ pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
     let requests = Arc::new(Mutex::new(Vec::new()));
 
     let seen = Arc::clone(&requests);
+    let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
     tokio::spawn(async move {
-        let mut replies = replies.into_iter().peekable();
-        while replies.peek().is_some() {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (status, reply) = if is_status(&request) {
-                DONE
-            } else {
-                seen.lock().unwrap().push(request);
-                replies.next().unwrap()
-            };
-
-            let response = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
+        // Each connection is served on its own, as the real servers do: one
+        // that is opened and says nothing yet does not hold up the others.
+        let mut connections = JoinSet::new();
+        while !replies.lock().unwrap().is_empty() {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (socket, _) = accepted.unwrap();
+                    connections.spawn(answer(socket, Arc::clone(&replies), Arc::clone(&seen)));
+                }
+                Some(answered) = connections.join_next() => answered.unwrap(),
+            }
         }
+        drop(listener);
+        while connections.join_next().await.is_some() {}
     });
     Server { url, requests }
+}
+
+/// Reads the request that comes through `socket` and gives it the next of the
+/// `replies`. With none left the connection is closed.
+async fn answer(
+    mut socket: TcpStream,
+    replies: Arc<Mutex<VecDeque<(u16, &'static str)>>>,
+    seen: Arc<Mutex<Vec<String>>>,
+) {
+    let request = read_request(&mut socket).await;
+    let (status, reply) = if is_status(&request) {
+        DONE
+    } else {
+        // Taken together, so that the requests are kept in the order they are answered.
+        let mut replies = replies.lock().unwrap();
+        let Some(reply) = replies.pop_front() else {
+            return;
+        };
+        seen.lock().unwrap().push(request);
+        reply
+    };
+
+    let response = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
 }
 
 /// Whether the request only sets the status a chat shows while the bot works.

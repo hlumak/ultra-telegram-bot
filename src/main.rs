@@ -7,6 +7,8 @@ mod app;
 mod command;
 mod config;
 mod downloader;
+mod ears;
+mod frames;
 mod games;
 mod handlers;
 mod init_data;
@@ -17,6 +19,7 @@ mod members;
 mod mentions;
 mod money;
 mod music;
+mod pictures;
 mod quote;
 mod quoted;
 mod rates;
@@ -45,6 +48,7 @@ use crate::app::App;
 use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
+use crate::ears::Ears;
 use crate::handlers::admin;
 use crate::handlers::uno::Uno;
 use crate::llm::Llm;
@@ -178,6 +182,17 @@ async fn start(config: &Config) -> Result<(App, Option<TcpListener>)> {
     } else {
         info!("LLM_API_KEY is not set: Трохим is switched off");
     }
+    let ears = (config.stt.as_ref()).map(|stt| {
+        Ears::new(
+            bot.http(),
+            stt.api_url.clone(),
+            stt.api_key.clone(),
+            stt.model.clone(),
+        )
+    });
+    if let Some(ears) = &ears {
+        info!("Трохим hears voice messages through {}", ears.model());
+    }
 
     let app = App::new(
         bot,
@@ -190,6 +205,7 @@ async fn start(config: &Config) -> Result<(App, Option<TcpListener>)> {
     )
     .owned_by(config.admin_id)
     .talking_through(llm)
+    .hearing_through(ears)
     .playing_uno(uno);
     Ok((app, uno_link))
 }
@@ -223,6 +239,8 @@ async fn poll(app: &Arc<App>) {
         .timeout(LONG_POLL_SECS)
         .allowed_updates(vec![
             AllowedUpdate::Message,
+            // A name added to a message calls Трохим as well.
+            AllowedUpdate::EditedMessage,
             AllowedUpdate::CallbackQuery,
             // Being removed from a group is only told reliably this way.
             AllowedUpdate::MyChatMember,
@@ -257,6 +275,9 @@ async fn poll(app: &Arc<App>) {
             match update.content {
                 UpdateContent::Message(message) => {
                     handlers.spawn(async move { app.handle(*message).await });
+                }
+                UpdateContent::EditedMessage(message) => {
+                    handlers.spawn(async move { app.handle_edit(*message).await });
                 }
                 UpdateContent::CallbackQuery(query) => {
                     handlers.spawn(async move { app.handle_callback(*query).await });

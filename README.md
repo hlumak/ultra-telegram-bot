@@ -52,6 +52,8 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   думаєш?"), answer one of his answers or mention the bot, and he says what he thinks
   - Sharp-tongued, swears, helps when asked and loses patience with silly questions
   - Follows the conversation: he sees the last 30 messages of the chat
+  - Looks at photos, videos and stickers, and hears voice messages if
+    `STT_API_KEY` is set
   - Off unless `LLM_API_KEY` is set
 - **Keyboard removal**: clears a reply keyboard stuck in the chat
 - Works in groups, supergroups and forum topics
@@ -125,6 +127,9 @@ updated daily. Nothing is installed system-wide.
 | `LLM_API_KEY` | for Трохим | An Anthropic API key; see "Трохим" |
 | `LLM_MODEL` | no | The model that speaks for Трохим (default `claude-haiku-5-5`) |
 | `LLM_API_URL` | no | Address of the model's API, if not Anthropic's own |
+| `STT_API_KEY` | for voice | A [Groq](https://console.groq.com/keys) key: with it Трохим hears voice messages |
+| `STT_MODEL` | no | The model that recognizes speech (default `whisper-large-v3`) |
+| `STT_API_URL` | no | Address of another service with the same API as Groq's or OpenAI's |
 | `BOT_API_URL` | no | Address of a self-hosted Bot API server to use instead of Telegram's |
 | `UNO_APP` | for UNO | The short name of the Mini App from @BotFather; see "UNO" |
 | `UNO_SECRET` | for UNO | What the bot and the game's server know each other by, 32 characters or more |
@@ -135,27 +140,53 @@ updated daily. Nothing is installed system-wide.
 
 ## Трохим
 
-Set `LLM_API_KEY` to a key from [platform.claude.com](https://platform.claude.com)
-and the groups the bot serves get Трохим. He answers a message that has his name
-in it in any form (Трохим, Трохиме, Трохима), a reply to one of his own answers,
-or a mention of the bot's @username; he never speaks first and stays out of
-private chats. To hear the messages he needs what the links and the money need:
-admin rights in the group, or privacy mode turned off.
+Set `LLM_API_KEY` to a key from
+[platform.claude.com](https://platform.claude.com) and the groups the bot serves
+get Трохим. He answers a message that has his name in it in any form (Трохим,
+Трохиме, Трохима) or misspelt as Трахим or Трохім, a reply to one of his own
+answers, or a mention of the bot's @username; he never speaks first and stays
+out of private chats. A name added by an edit calls him too, as long as he
+remembers the message; a correction of what he has answered does not. An admin
+who writes as the group is heard like anyone else. A reply that is nothing but
+laughter gets a reaction from him and no answer, which costs nothing. To hear
+the messages he needs what the links and the money need: admin rights in the
+group, or privacy mode turned off.
 
 Every answer is a request to Anthropic's API, paid from the key's account. To
 keep that in hand he gives one answer at a time per group: people who call him
 while he is answering wait for their turn, four of them at most, and are
 answered in the order they called. He answers the same person at most once in
-five seconds; a call before that is dropped. All the
-groups together get at most 200 answers an hour.
+five seconds; a call before that is dropped. A group gets at most 100 answers an
+hour, failed ones not counted: when they run out he says once that he is off for
+a while. All the groups together get at most 200, failed ones included. What
+each request cost, in tokens, is in the log. His instructions, the same in every
+request, are cached by the API for five minutes, so a lively conversation pays
+for them in full only once.
 
-He remembers the last 30 text messages of each group, up to 500 characters of
-each, in memory only: a restart clears it, and nothing is written to the
-database. Those messages, with the first names of their authors, are what goes
-to Anthropic. The model is told who Трохим is and what the chat said, and
-nothing about the bot, its owner or its server, so there is nothing he can be
-talked into giving away. What he says goes out as plain text, and a username in
-it tags nobody.
+He looks at the photo, the video, the round video, the GIF, the sticker or the
+picture or video sent as a file in the message he answers and in the one it
+replies to, and at no others: to show him something, call him in a reply to it.
+The model takes no video, so the bot cuts up to four frames out of it with its
+own `ffmpeg`. Of a video over 20 MB, which the Bot API does not hand to bots, or
+larger than 2560 by 1440, which takes too much memory, he sees only the small
+preview. An answer about a picture costs about twice as much as one without.
+
+The model takes no sound either. With `STT_API_KEY` set, a voice or a round
+video message is turned into text by Groq when it replies to one of his answers,
+or when somebody calls him in a reply to it; the rest are never sent there. Of a
+round video Groq gets the sound alone, without the picture. He listens to three
+minutes at most. Without the key he hears nothing and says so when asked.
+
+He remembers the last 30 messages of each group, up to 500 characters of each
+and 120 of the message it replies to, and his own last ten answers, so as not to
+repeat them. The message he answers he reads whole, with the one it replies to.
+All this is in memory only and a restart clears it; the database keeps nothing
+but the ids of his answers, by which he knows a reply to him. Those messages,
+with the names of their authors (a person's first name, the title of an admin or
+of a channel), and the pictures named above are what goes to Anthropic. The
+model is told who Трохим is and what the chat said, and nothing about the bot,
+its owner or its server, so there is nothing he can be talked into giving away.
+What he says goes out as plain text, and a username in it tags nobody.
 
 With `API_ID` and `API_HASH` set he knows more of a group. He is told who is in
 it, bots among them (the first hundred names and usernames, asked of Telegram

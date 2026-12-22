@@ -39,6 +39,11 @@ pub fn about(with_talk: bool, with_uno: bool) -> String {
         })
 }
 
+/// Whether `text` is what `about` says, as a chat shows it: without the markup.
+pub fn is_about(text: &str) -> bool {
+    text.starts_with("🛠 Бот-мультитул для груп")
+}
+
 pub const KEYBOARD_REMOVED: &str = "⌨️ Клавіатуру прибрано";
 
 pub const GROUP_ONLY: &str = "Цю команду можна використовувати тільки в групі!";
@@ -54,6 +59,8 @@ pub const UNSUPPORTED_TAG_MESSAGE: &str =
 pub const TAG_MESSAGE_UPDATED: &str = "Повідомлення для тегування оновлено.";
 pub const TAG_MESSAGE_UPDATE_FAILED: &str = "Помилка при оновленні повідомлення.";
 pub const NO_PENDING_REQUEST: &str = "Немає активного запиту на оновлення повідомлення.";
+pub const TAG_SETUP_ANONYMOUS: &str = "Ви пишете анонімно, від імені групи, тож написати вам \
+    особисто я не можу. Надішліть /set_tag_msg у відповідь на повідомлення, яким треба тегувати.";
 pub const START_BOT_FIRST: &str = "Спершу запустіть мене: натисніть кнопку нижче, а потім «Start» — \
 і я одразу попрошу нове повідомлення для тегування.";
 pub const START_BOT_BUTTON: &str = "🚀 Запустити бота";

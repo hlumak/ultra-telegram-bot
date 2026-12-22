@@ -31,6 +31,8 @@ IOWeight=20
 Nice=10
 MemoryHigh=384M
 MemoryMax=512M
+# A tool that takes too much memory is stopped alone, not with the bot
+OOMPolicy=continue
 TasksMax=256
 
 # Sandbox: the bot may write only to its data and tools folders

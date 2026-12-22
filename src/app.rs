@@ -10,6 +10,7 @@ use tracing::{debug, error};
 
 use crate::command::Command;
 use crate::downloader::Downloader;
+use crate::ears::Ears;
 use crate::games;
 use crate::handlers::access::Press;
 use crate::handlers::admin_screens::Tap;
@@ -53,10 +54,13 @@ pub struct App {
     songs_loading: Mutex<HashSet<(i64, i32)>>,
 }
 
-/// What Трохим talks with: the model that speaks for him and what he
-/// remembers of the chats.
+/// What Трохим talks with: the model that speaks for him, what he hears
+/// speech with and what he remembers of the chats.
 pub struct Talk {
     pub llm: Llm,
+    /// `None` when no service that recognizes speech is configured: he is
+    /// then deaf to voice messages.
+    pub ears: Option<Ears>,
     pub memory: Memory,
 }
 
@@ -113,8 +117,18 @@ impl App {
     pub fn talking_through(mut self, llm: Option<Llm>) -> Self {
         self.talk = llm.map(|llm| Talk {
             llm,
+            ears: None,
             memory: Memory::default(),
         });
+        self
+    }
+
+    /// Lets Трохим, if he is in the bot, hear voice messages through `ears`.
+    #[must_use]
+    pub fn hearing_through(mut self, ears: Option<Ears>) -> Self {
+        if let Some(talk) = &mut self.talk {
+            talk.ears = ears;
+        }
         self
     }
 
@@ -139,6 +153,12 @@ impl App {
                 "handling a message failed: {error:#}"
             ),
         }
+    }
+
+    /// Handles an edit of a message. Only Трохим minds: a price or a link is
+    /// answered once, as it was first written.
+    pub async fn handle_edit(&self, message: Message) {
+        talk::hear_edited(self, &message).await;
     }
 
     /// Handles a change of the bot's own membership in a chat.
