@@ -37,10 +37,11 @@ function flower(x, y, size) {
   return svg('g', { transform: `translate(${x} ${y}) scale(${size / 88})` }, ...petals);
 }
 
-/** The picture of a card, face up. */
-export function face({ color, face: value }) {
+/** The picture of a card, face up. A wild one is painted in the colour it was `chosen` to be. */
+export function face({ color, face: value }, chosen = null) {
+  const painted = color === null ? chosen : null;
   const picture = svg('svg', {
-    viewBox: '0 0 100 150', class: `face paper-${color ?? 'wild'}`, 'aria-hidden': 'true', focusable: 'false',
+    viewBox: '0 0 100 150', class: `face paper-${color ?? painted ?? 'wild'}`, 'aria-hidden': 'true', focusable: 'false',
   }, svg('rect', { class: 'paper', width: 100, height: 150, rx: 10 }), svg('path', { class: 'colored', d: LACE }));
 
   const corner = { draw2: '+2', wild4: '+4' }[value] ?? (/^\d$/.test(value) ? value : null);
@@ -54,10 +55,10 @@ export function face({ color, face: value }) {
       picture.append(use(`sign-${value}`, 58, 101, 56));
       break;
     case 'wild':
-      picture.append(flower(50, 75, 78));
+      picture.append(painted ? use(`mark-${painted}`, 50, 75, 66) : flower(50, 75, 78));
       break;
     case 'wild4':
-      picture.append(flower(50, 91, 74));
+      picture.append(painted ? use(`mark-${painted}`, 50, 92, 62) : flower(50, 91, 74));
       break;
     default:
       picture.append(text(corner, 56, 124, corner.length > 1 ? 46 : 68, 'middle'));
@@ -80,7 +81,8 @@ let doilies = 0;
 
 /**
  * A paper doily with the marks of `color` cut out of it, or of all four
- * colours in turn. With `way` 1 or -1 it has arrows for the direction of play.
+ * colours in turn. With `way` 1 or -1 it has arrows for the direction of play:
+ * glued on, since a hole would be too dark on red, green and blue.
  */
 export function doily(color, way = 0) {
   const around = (count, make, shift = 0) =>
@@ -91,16 +93,18 @@ export function doily(color, way = 0) {
   const holes = [
     ...around(16, () => svg('circle', { cx: 0, cy: -91, r: 5 })),
     ...around(8, (place) => use(`mark-${color ?? COLORS[place % 4]}`, 0, -66, 22), 0.5),
-    ...around(8, () => way
-      ? svg('path', { transform: `translate(0 -65) scale(${way} 1)`, d: 'M-6 -9L6 0L-6 9L-2 0z' })
-      : svg('path', { d: 'M0 -76L6 -65L0 -54L-6 -65z' })),
+    ...(way ? [] : around(8, () => svg('path', { d: 'M0 -76L6 -65L0 -54L-6 -65z' }))),
     ...around(24, () => svg('path', { d: 'M0 -48L2.600 -42L0 -36L-2.600 -42z' })),
   ];
+
+  const arrows = way ? around(8, () =>
+    svg('path', { transform: `translate(0 -66) scale(${way} 1)`, d: 'M-11 -17L11 0L-11 17L-3 0z' })) : [];
 
   const id = `doily-${(doilies += 1)}`;
   return svg('svg', { viewBox: '-104 -104 208 208', class: `doily paper-${color ?? 'white'}`, 'aria-hidden': 'true', focusable: 'false' },
     svg('mask', { id, x: -104, y: -104, width: 208, height: 208, maskUnits: 'userSpaceOnUse' },
       svg('g', { fill: '#fff' }, svg('circle', { r: 88 }), ...scallops),
       svg('g', { fill: '#000', color: '#000' }, ...holes)),
-    svg('rect', { class: 'colored', x: -104, y: -104, width: 208, height: 208, mask: `url(#${id})` }));
+    svg('rect', { class: 'colored', x: -104, y: -104, width: 208, height: 208, mask: `url(#${id})` }),
+    svg('g', { class: 'arrows' }, ...arrows));
 }
