@@ -80,8 +80,9 @@ impl Llm {
         &self.model
     }
 
-    /// Asks the model, told who it is by `system`, to answer `user`: a text,
-    /// or pieces of text and pictures as the API takes them.
+    /// Asks the model, told who it is by `system`, to answer `user` without
+    /// any tools: a text, or pieces of text and pictures as the API takes them.
+    #[cfg(test)]
     pub async fn reply(&self, system: &str, user: impl Into<Value>) -> Result<Reply> {
         let messages = json!([{"role": "user", "content": user.into()}]);
         match self.turn(system, &messages, None).await? {
@@ -193,7 +194,12 @@ impl Llm {
             .filter_map(|block| block["text"].as_str())
             .collect();
         if answer.trim().is_empty() {
-            bail!("the model's answer has no text in it");
+            // What kinds of pieces came tells what went wrong, and gives no words away.
+            let pieces: Vec<_> = (message.content.iter())
+                .filter_map(|block| block["type"].as_str())
+                .collect();
+            let reason = message.stop_reason.as_deref().unwrap_or("nothing");
+            bail!("the model's answer has no text in it: it stopped for {reason} after {pieces:?}");
         }
         Ok(Step::Said(Reply::Text(answer)))
     }

@@ -205,6 +205,14 @@ impl App {
     }
 
     async fn route(&self, message: &Message) -> Result<()> {
+        // A group that becomes a supergroup numbers its messages anew, so the
+        // old ones cannot be kept among them.
+        let left = (message.migrate_to_chat_id)
+            .map_or(message.migrate_from_chat_id, |_| Some(message.chat.id));
+        if let Some(old_id) = left {
+            talk::forget(self, old_id).await;
+        }
+
         if !access::admit(self, message).await? {
             return Ok(());
         }

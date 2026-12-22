@@ -14,6 +14,7 @@ use frankenstein::{AsyncTelegramApi, ParseMode};
 use tracing::{info, warn};
 
 use crate::app::App;
+use crate::handlers::talk;
 use crate::mentions::escape_html;
 use crate::store::{Access, Status};
 use crate::telegram::{Target, is_group, is_private, reply_text, send_text};
@@ -93,6 +94,9 @@ pub async fn membership(app: &App, update: &ChatMemberUpdated) -> Result<()> {
         update.new_chat_member,
         ChatMember::Left(_) | ChatMember::Kicked(_)
     );
+    if group && gone {
+        talk::forget(app, update.chat.id).await;
+    }
     if app.admin_id.is_some() && group && gone && app.store.forget_access(update.chat.id).await? {
         info!(chat = update.chat.id, "removed from a group: forgot it");
     }
@@ -214,6 +218,7 @@ pub async fn decide(
             if let Err(error) = app.bot.leave_chat(&params).await {
                 info!(chat = chat_id, "could not leave the group: {error}");
             }
+            talk::forget(app, chat_id).await;
             app.store.forget_access(chat_id).await?;
         }
         (Action::Deny, false) => {
@@ -354,12 +359,14 @@ mod tests {
     use frankenstein::types::{CallbackQuery, ChatMemberUpdated, Message};
 
     use super::{Action, Press};
+    use crate::app::App;
     use crate::store::Status;
     use crate::testing::{
         ADMIN, DONE, NOTHING, SENT, app, app_with_admin, body, group_message, method,
         private_message, private_message_from, serve,
     };
     use crate::texts;
+    use crate::trokhym::Said;
 
     const FORBIDDEN: (u16, &str) = (
         403,
@@ -1013,6 +1020,53 @@ mod tests {
         assert_eq!(app.store.access(-100).await.unwrap(), None);
         assert!(app.store.access(-200).await.unwrap().is_some());
         assert_eq!(telegram.requests(), NOTHING);
+    }
+
+    /// Writes down one message of the chat.
+    async fn write_down(app: &App, chat_id: i64) {
+        let said = Said::by("Ann", "привіт", 1_700_000_000);
+        app.store.write_down(chat_id, 1, &said).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_said_in_a_group_is_forgotten_with_it() {
+        let telegram = serve(vec![]).await;
+        let rates = serve(vec![]).await;
+        // An owner or none: the words of a group are not kept without it.
+        let (app, _dir) = app(&telegram, &rates).await;
+        write_down(&app, -100).await;
+        write_down(&app, -200).await;
+
+        app.handle_membership(membership(GROUP, r#""status":"left""#))
+            .await;
+
+        assert_eq!(app.store.count_said(-100).await.unwrap(), 0);
+        assert_eq!(app.store.count_said(-200).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_group_that_becomes_a_supergroup_starts_its_history_anew() {
+        let telegram = serve(vec![]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+        for (chat, event) in [
+            (
+                r#"{"id":-100,"type":"group","title":"Group"}"#,
+                r#""migrate_to_chat_id":-1001"#,
+            ),
+            (
+                r#"{"id":-1001,"type":"supergroup","title":"Group"}"#,
+                r#""migrate_from_chat_id":-100"#,
+            ),
+        ] {
+            write_down(&app, -100).await;
+            write_down(&app, -1001).await;
+
+            app.handle(group_event(chat, event)).await;
+
+            assert_eq!(app.store.count_said(-100).await.unwrap(), 0, "{event}");
+            assert_eq!(app.store.count_said(-1001).await.unwrap(), 1, "{event}");
+        }
     }
 
     #[tokio::test]

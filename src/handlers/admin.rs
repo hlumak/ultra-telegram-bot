@@ -129,6 +129,7 @@ async fn chat(app: &App, access: &Access, origin: Origin) -> Result<Screen> {
         Some(Holdings {
             has_tag_message: app.store.tag_message(access.chat_id).await?.is_some(),
             pack: (app.store.pack(access.chat_id).await?).map(|pack| pack.name),
+            said: app.store.count_said(access.chat_id).await?,
         })
     } else {
         None

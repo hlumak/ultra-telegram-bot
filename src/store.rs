@@ -1,5 +1,6 @@
-//! Per-group settings in a local `SQLite` file.
+//! Per-group settings, and what was said to Трохим, in a local `SQLite` file.
 
+use std::cmp::Reverse;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -7,6 +8,7 @@ use libsql::{Builder, Connection, Row, params};
 use uno_link::Stage;
 
 use crate::tag_message::TagMessage;
+use crate::trokhym::{self, Said};
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS tag_messages (
@@ -38,6 +40,13 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS talk_answers (
         chat_id    INTEGER NOT NULL,
         message_id INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS said (
+        chat_id    INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        at         INTEGER NOT NULL,
+        line       TEXT    NOT NULL,
         PRIMARY KEY (chat_id, message_id)
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS uno_tables (
@@ -319,8 +328,7 @@ impl Store {
     }
 }
 
-/// Which messages of the bot are Трохим's answers: only their ids, not a word
-/// of what they say.
+/// Which messages of the bot are Трохим's answers, by their ids.
 impl Store {
     /// Remembers that the message `message_id` of the chat is his answer.
     pub async fn add_answer(&self, chat_id: i64, message_id: i32) -> Result<()> {
@@ -344,6 +352,229 @@ impl Store {
             .await?;
         Ok(rows.next().await?.is_some())
     }
+}
+
+/// How many of the last messages of a group are kept for Трохим. With the ages
+/// below it keeps the file to a few megabytes a group.
+const SAID_AT_MOST: i32 = 20_000;
+const DAY: i64 = 24 * 60 * 60;
+/// How old a message is when it is condensed, in seconds.
+const OLD: i64 = 30 * DAY;
+/// How old it is when it is let go of: Telegram still has it.
+const TOO_OLD: i64 = 365 * DAY;
+
+/// What was said in the groups Трохим is in, his own answers among it: what
+/// he goes on from after a restart, and what he searches when asked.
+impl Store {
+    /// Writes down the message `message_id` of the chat, over what it said
+    /// before if it was edited, and lets go of the one too many.
+    pub async fn write_down(&self, chat_id: i64, message_id: i32, said: &Said) -> Result<()> {
+        self.connection
+            .execute(
+                "INSERT INTO said (chat_id, message_id, at, line) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (chat_id, message_id) DO UPDATE SET line = excluded.line",
+                params![chat_id, message_id, said.at, said.line.as_str()],
+            )
+            .await?;
+        // The messages of a chat are numbered in the order they come.
+        self.connection
+            .execute(
+                "DELETE FROM said WHERE chat_id = ?1 AND message_id <= ?2",
+                params![chat_id, message_id.saturating_sub(SAID_AT_MOST)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The groups of which something is written down.
+    pub async fn talking_chats(&self) -> Result<Vec<i64>> {
+        let mut rows = self
+            .connection
+            .query("SELECT DISTINCT chat_id FROM said", ())
+            .await?;
+        let mut chats = Vec::new();
+        while let Some(row) = rows.next().await? {
+            chats.push(row.get(0)?);
+        }
+        Ok(chats)
+    }
+
+    /// The last `at_most` messages of the chat with their ids, oldest first.
+    pub async fn last_said(&self, chat_id: i64, at_most: usize) -> Result<Vec<(i32, String)>> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT message_id, line FROM said WHERE chat_id = ?1
+                 ORDER BY message_id DESC LIMIT ?2",
+                params![chat_id, i64::try_from(at_most)?],
+            )
+            .await?;
+        let mut said = Vec::new();
+        while let Some(row) = rows.next().await? {
+            said.push((row.get(0)?, row.get(1)?));
+        }
+        said.reverse();
+        Ok(said)
+    }
+
+    /// When the earliest message kept of the chat was written.
+    pub async fn first_said_at(&self, chat_id: i64) -> Result<Option<i64>> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT at FROM said WHERE chat_id = ?1 ORDER BY message_id LIMIT 1",
+                params![chat_id],
+            )
+            .await?;
+        Ok(rows.next().await?.map(|row| row.get(0)).transpose()?)
+    }
+
+    /// How many messages of the chat are kept.
+    pub async fn count_said(&self, chat_id: i64) -> Result<u64> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT COUNT(*) FROM said WHERE chat_id = ?1",
+                params![chat_id],
+            )
+            .await?;
+        let row = rows.next().await?.context("a count came back empty")?;
+        Ok(row.get(0)?)
+    }
+
+    /// What was said in the chat from the moment `since` on and before the
+    /// message `before`, oldest first and `at_most` of it.
+    pub async fn said_since(
+        &self,
+        chat_id: i64,
+        since: i64,
+        before: i32,
+        at_most: usize,
+    ) -> Result<Vec<Said>> {
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT at, line FROM said
+                 WHERE chat_id = ?1 AND message_id < ?2 AND at >= ?3
+                 ORDER BY message_id LIMIT ?4",
+                params![chat_id, before, since, i64::try_from(at_most)?],
+            )
+            .await?;
+        let mut said = Vec::new();
+        while let Some(row) = rows.next().await? {
+            said.push(read_said(&row)?);
+        }
+        Ok(said)
+    }
+
+    /// What was said in the chat before the message `before` with any of
+    /// `words` in it, given in lower case, oldest first. Of more than
+    /// `at_most` those stay that hold the most of the words, then the latest.
+    pub async fn said_with(
+        &self,
+        chat_id: i64,
+        words: &[String],
+        before: i32,
+        at_most: usize,
+    ) -> Result<Vec<Said>> {
+        // `SQLite` knows the case of Latin letters only, so the words are
+        // looked for here.
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT at, line FROM said WHERE chat_id = ?1 AND message_id < ?2
+                 ORDER BY message_id DESC",
+                params![chat_id, before],
+            )
+            .await?;
+        let mut found = Vec::new();
+        let mut back = 0_usize;
+        while let Some(row) = rows.next().await? {
+            back += 1;
+            let said = read_said(&row)?;
+            let line = said.line.to_lowercase();
+            let held = (words.iter())
+                .filter(|word| line.contains(word.as_str()))
+                .count();
+            if held > 0 {
+                found.push((Reverse(held), back, said));
+            }
+        }
+        found.sort_by_key(|(held, back, _)| (*held, *back));
+        found.truncate(at_most);
+        found.sort_by_key(|(_, back, _)| Reverse(*back));
+        Ok(found.into_iter().map(|(_, _, said)| said).collect())
+    }
+
+    /// Tidies up what is written down as of `now`, so that the file stays
+    /// small: what is over a year old goes, and what is over a month old is
+    /// condensed. Gives how many messages were let go of.
+    pub async fn tidy_said(&self, now: i64) -> Result<u64> {
+        let mut gone = self
+            .connection
+            .execute("DELETE FROM said WHERE at < ?1", params![now - TOO_OLD])
+            .await?;
+
+        let mut changes: Vec<(i64, i32, Option<String>)> = Vec::new();
+        let mut rows = self
+            .connection
+            .query(
+                "SELECT chat_id, message_id, line FROM said WHERE at < ?1",
+                params![now - OLD],
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let line: String = row.get(2)?;
+            let condensed = trokhym::condensed(&line);
+            if condensed.as_ref() != Some(&line) {
+                changes.push((row.get(0)?, row.get(1)?, condensed));
+            }
+        }
+        drop(rows);
+        if gone == 0 && changes.is_empty() {
+            return Ok(0);
+        }
+
+        // All at once: one by one, each would wait for the disk.
+        let transaction = self.connection.transaction().await?;
+        for (chat_id, message_id, condensed) in changes {
+            if let Some(line) = condensed {
+                transaction
+                    .execute(
+                        "UPDATE said SET line = ?3 WHERE chat_id = ?1 AND message_id = ?2",
+                        params![chat_id, message_id, line],
+                    )
+                    .await?;
+            } else {
+                gone += transaction
+                    .execute(
+                        "DELETE FROM said WHERE chat_id = ?1 AND message_id = ?2",
+                        params![chat_id, message_id],
+                    )
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        // Only this gives the room back to the disk.
+        self.connection.execute("VACUUM", ()).await?;
+        Ok(gone)
+    }
+
+    /// Forgets all that was said in the chat.
+    pub async fn forget_said(&self, chat_id: i64) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM said WHERE chat_id = ?1", params![chat_id])
+            .await?;
+        Ok(())
+    }
+}
+
+/// A row of the moment and the line of a message.
+fn read_said(row: &Row) -> Result<Said> {
+    Ok(Said {
+        at: row.get(0)?,
+        line: row.get(1)?,
+    })
 }
 
 /// The access list: who may use the bot.
@@ -568,6 +799,7 @@ mod tests {
 
     use super::{Pack, Status, Store, UnoTable};
     use crate::tag_message::{MediaKind, TagMessage};
+    use crate::trokhym::Said;
 
     fn text(text: &str) -> TagMessage {
         TagMessage::Text {
@@ -587,6 +819,163 @@ mod tests {
         assert!(store.is_answer(-100, 9).await.unwrap());
         assert!(!store.is_answer(-100, 8).await.unwrap());
         assert!(!store.is_answer(-200, 9).await.unwrap());
+    }
+
+    /// A store that holds these lines of the chat -100, numbered from 1 and
+    /// written a second apart.
+    async fn store_with(lines: &[&str]) -> Store {
+        let store = Store::open(":memory:").await.unwrap();
+        for (id, line) in (1..).zip(lines) {
+            write_down(&store, -100, id, line).await;
+        }
+        store
+    }
+
+    async fn write_down(store: &Store, chat_id: i64, message_id: i32, line: &str) {
+        let said = Said {
+            at: 1000 + i64::from(message_id),
+            line: line.to_owned(),
+        };
+        store.write_down(chat_id, message_id, &said).await.unwrap();
+    }
+
+    fn lines(said: Vec<Said>) -> Vec<String> {
+        said.into_iter().map(|said| said.line).collect()
+    }
+
+    #[tokio::test]
+    async fn what_was_said_is_kept_corrected_and_forgotten() {
+        let store = store_with(&["Ann: превіт", "Bob: шо", "Ann: нічо"]).await;
+        write_down(&store, -200, 1, "Eve: таємниця").await;
+        write_down(&store, -100, 1, "Ann: привіт").await;
+
+        let last = store.last_said(-100, 2).await.unwrap();
+        assert_eq!(
+            last,
+            [(2, "Bob: шо".to_owned()), (3, "Ann: нічо".to_owned())]
+        );
+        let all = store.last_said(-100, 10).await.unwrap();
+        assert_eq!(all[0], (1, "Ann: привіт".to_owned()));
+        assert_eq!(store.count_said(-100).await.unwrap(), 3);
+        assert_eq!(store.first_said_at(-100).await.unwrap(), Some(1001));
+        let mut chats = store.talking_chats().await.unwrap();
+        chats.sort_unstable();
+        assert_eq!(chats, [-200, -100]);
+
+        store.forget_said(-100).await.unwrap();
+
+        assert_eq!(store.count_said(-100).await.unwrap(), 0);
+        assert_eq!(store.first_said_at(-100).await.unwrap(), None);
+        assert_eq!(store.count_said(-200).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_last_messages_of_a_chat_are_kept() {
+        let store = store_with(&["Ann: раз", "Ann: два"]).await;
+        write_down(&store, -200, 1, "Eve: своє").await;
+
+        write_down(&store, -100, 20_001, "Ann: три").await;
+
+        let kept = store.last_said(-100, 10).await.unwrap();
+        assert_eq!(
+            kept,
+            [(2, "Ann: два".to_owned()), (20_001, "Ann: три".to_owned())]
+        );
+        assert_eq!(store.count_said(-200).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn old_messages_are_condensed_and_the_oldest_let_go_of() {
+        const DAY: i64 = 24 * 60 * 60;
+        let store = Store::open(":memory:").await.unwrap();
+        let now = 1_797_951_600;
+        for (id, days, line) in [
+            (1, 366, "Ann: торік"),
+            (2, 364, "Ann: майже рік тому"),
+            (3, 31, "Bob: ахаха"),
+            (4, 31, "Bob (у відповідь на «Ann: шо»): нічо такого"),
+            (5, 29, "Bob: ахаха"),
+            (6, 29, "Bob (у відповідь на «Ann: шо»): нічо"),
+        ] {
+            let said = Said {
+                at: now - days * DAY,
+                line: line.to_owned(),
+            };
+            store.write_down(-100, id, &said).await.unwrap();
+        }
+
+        assert_eq!(store.tidy_said(now).await.unwrap(), 2);
+
+        let kept = store.last_said(-100, 10).await.unwrap();
+        let kept: Vec<(i32, &str)> = kept.iter().map(|(id, line)| (*id, line.as_str())).collect();
+        assert_eq!(
+            kept,
+            [
+                (2, "Ann: майже рік тому"),
+                (4, "Bob: нічо такого"),
+                (5, "Bob: ахаха"),
+                (6, "Bob (у відповідь на «Ann: шо»): нічо"),
+            ]
+        );
+        assert_eq!(store.tidy_said(now).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_file_gets_smaller_once_old_messages_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot.db");
+        let store = Store::open(&path).await.unwrap();
+        for id in 1..=300 {
+            write_down(&store, -100, id, &"я".repeat(500)).await;
+        }
+        let full = std::fs::metadata(&path).unwrap().len();
+
+        assert_eq!(store.tidy_said(1_797_951_600).await.unwrap(), 300);
+
+        let left = std::fs::metadata(&path).unwrap().len();
+        assert!(left * 2 < full, "{full} bytes became {left}");
+    }
+
+    #[tokio::test]
+    async fn what_was_said_is_read_from_a_moment_on() {
+        let store = store_with(&["Ann: раз", "Ann: два", "Ann: три", "Ann: чотири"]).await;
+        write_down(&store, -200, 3, "Eve: своє").await;
+
+        let said = store.said_since(-100, 1002, 4, 10).await.unwrap();
+        assert_eq!(said[0].at, 1002);
+        assert_eq!(lines(said), ["Ann: два", "Ann: три"]);
+        let said = store.said_since(-100, 0, 4, 1).await.unwrap();
+        assert_eq!(lines(said), ["Ann: раз"]);
+    }
+
+    #[tokio::test]
+    async fn what_was_said_is_searched_by_words_in_any_case() {
+        let store = store_with(&[
+            "Льоша: НАЗИВАЙ мене Царь",
+            "Макс: го в кіно",
+            "Трохим: Добре, царь так царь",
+            "Льоша: як мене називати?",
+        ])
+        .await;
+        write_down(&store, -200, 1, "Eve: царь").await;
+        let words = |words: &[&str]| -> Vec<String> {
+            words.iter().map(|word| (*word).to_owned()).collect()
+        };
+
+        let search = words(&["назив", "царь"]);
+        let found = store.said_with(-100, &search, 4, 10).await.unwrap();
+        assert_eq!(
+            lines(found),
+            ["Льоша: НАЗИВАЙ мене Царь", "Трохим: Добре, царь так царь"]
+        );
+        // The one that holds both words outweighs the later one.
+        let found = store.said_with(-100, &search, 4, 1).await.unwrap();
+        assert_eq!(lines(found), ["Льоша: НАЗИВАЙ мене Царь"]);
+        // Of equals the later one stays.
+        let found = (store.said_with(-100, &words(&["царь"]), 4, 1).await).unwrap();
+        assert_eq!(lines(found), ["Трохим: Добре, царь так царь"]);
+        let found = (store.said_with(-100, &words(&["море"]), 4, 10).await).unwrap();
+        assert!(found.is_empty());
     }
 
     #[tokio::test]

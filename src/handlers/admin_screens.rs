@@ -250,6 +250,8 @@ pub struct Holdings {
     pub has_tag_message: bool,
     /// The name of the group's sticker pack, as in its address.
     pub pack: Option<String>,
+    /// How many of its messages are kept for Трохим.
+    pub said: u64,
 }
 
 /// The page of one chat: what is known about it and what can be done with
@@ -283,6 +285,9 @@ pub fn chat(access: &Access, holdings: Option<&Holdings>, origin: Origin) -> Scr
             Some(name) => texts::HAS_PACK.replace("{link}", &pack_link(name)),
             None => texts::NO_PACK.to_owned(),
         });
+        if holdings.said > 0 {
+            lines.push(texts::HOLDS_SAID.replace("{count}", &holdings.said.to_string()));
+        }
     }
 
     let act = |text: &str, action| {
@@ -423,6 +428,7 @@ mod tests {
     const NOTHING_HELD: Holdings = Holdings {
         has_tag_message: false,
         pack: None,
+        said: 0,
     };
 
     /// `count` allowed groups, "Group 01" with the id -1 and so on.
@@ -747,18 +753,20 @@ mod tests {
     }
 
     #[test]
-    fn a_group_with_a_tag_message_and_a_pack_shows_both() {
+    fn a_group_shows_what_is_kept_for_it() {
         let group = access(-100, "Group", Status::Allowed);
         let held = Holdings {
             has_tag_message: true,
             pack: Some("quotes_100_by_multi_bot".to_owned()),
+            said: 1234,
         };
 
         let screen = chat(&group, Some(&held), at(Section::Groups, 0));
 
         assert!(screen.text.ends_with(
             "\nПовідомлення для тегування: є\n\
-             Стікерпак: <a href=\"https://t.me/addstickers/quotes_100_by_multi_bot\">відкрити</a>"
+             Стікерпак: <a href=\"https://t.me/addstickers/quotes_100_by_multi_bot\">відкрити</a>\n\
+             Повідомлень у пам'яті Трохима: 1234"
         ));
     }
 

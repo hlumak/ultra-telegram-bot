@@ -49,8 +49,8 @@ use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
 use crate::ears::Ears;
-use crate::handlers::admin;
 use crate::handlers::uno::Uno;
+use crate::handlers::{admin, talk};
 use crate::llm::Llm;
 use crate::members::Members;
 use crate::rates::Rates;
@@ -91,11 +91,16 @@ async fn run() -> Result<()> {
     let (app, uno_link) = start(&config).await?;
     let app = Arc::new(app);
     let link = uno_link.map(|listener| link::listen(Arc::clone(&app), listener));
+    talk::recall(&app).await;
+    let tidying = tokio::spawn(talk::tidy_daily(Arc::clone(&app)));
     info!("running as @{}", app.bot_username);
 
     poll(&app).await;
 
     info!("shutting down");
+    // It holds on to the bot, which is to be taken apart below.
+    tidying.abort();
+    let _ = tidying.await;
     if let Some(link) = link {
         link.stop().await;
     }

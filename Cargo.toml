@@ -48,6 +48,9 @@ url = "2.5.9"
 yt-dlp = "2.11"
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+
 [lints]
 workspace = true
 

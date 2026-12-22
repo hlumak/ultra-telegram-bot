@@ -51,7 +51,8 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 - **Трохим**, a character who talks in the group: call him by name ("Трохиме, шо
   думаєш?"), answer one of his answers or mention the bot, and he says what he thinks
   - Sharp-tongued, swears, helps when asked and loses patience with silly questions
-  - Follows the conversation: he sees the last 30 messages of the chat
+  - Follows the conversation: he sees the last 60 messages of the chat, and
+    searches the older ones when asked about them
   - Looks at photos, videos and stickers, and hears voice messages if
     `STT_API_KEY` is set
   - Off unless `LLM_API_KEY` is set
@@ -158,10 +159,11 @@ while he is answering wait for their turn, four of them at most, and are
 answered in the order they called. He answers the same person at most once in
 five seconds; a call before that is dropped. A group gets at most 100 answers an
 hour, failed ones not counted: when they run out he says once that he is off for
-a while. All the groups together get at most 200, failed ones included. What
-each request cost, in tokens, is in the log. His instructions, the same in every
-request, are cached by the API for five minutes, so a lively conversation pays
-for them in full only once.
+a while. When an answer fails he says so instead of going silent. All the groups
+together get at most 200, failed ones included. What each request cost, in
+tokens, is in the log. His instructions, the same in every request, are cached
+by the API for five minutes, so a lively conversation pays for them in full only
+once.
 
 He looks at the photo, the video, the round video, the GIF, the sticker or the
 picture or video sent as a file in the message he answers and in the one it
@@ -177,25 +179,37 @@ or when somebody calls him in a reply to it; the rest are never sent there. Of a
 round video Groq gets the sound alone, without the picture. He listens to three
 minutes at most. Without the key he hears nothing and says so when asked.
 
-He remembers the last 30 messages of each group, up to 500 characters of each
+He remembers the last 60 messages of each group, up to 500 characters of each
 and 120 of the message it replies to, and his own last ten answers, so as not to
 repeat them. The message he answers he reads whole, with the one it replies to.
-All this is in memory only and a restart clears it; the database keeps nothing
-but the ids of his answers, by which he knows a reply to him. Those messages,
-with the names of their authors (a person's first name, the title of an admin or
-of a channel), and the pictures named above are what goes to Anthropic. The
-model is told who Трохим is and what the chat said, and nothing about the bot,
-its owner or its server, so there is nothing he can be talked into giving away.
-What he says goes out as plain text, and a username in it tags nobody.
+Those messages, with the names of their authors (a person's first name, the
+title of an admin or of a channel), and the pictures named above are what goes
+to Anthropic. The model is told who Трохим is and what the chat said, and
+nothing about the bot, its owner or its server, so there is nothing he can be
+talked into giving away. What he says goes out as plain text, and a username in
+it tags nobody.
 
-With `API_ID` and `API_HASH` set he knows more of a group. He is told who is in
-it, bots among them (the first hundred names and usernames, asked of Telegram
-once an hour), and these go to Anthropic too. In a supergroup he can also read
-its past when asked about it ("what did we talk about a year ago"): the model
-names a date, and up to 80 text messages from that moment on, 300 characters of
-each, are read from Telegram and sent to it, at most twice for one answer.
-Nothing of this is stored. Such an answer costs one more request to the model
-for each reading.
+What he hears is also written down in the bot's database (`bot.db` in
+`DATA_DIR`): the text of the messages of the groups he is in and the names of
+their authors, no pictures or sound. After a restart he goes on from there, and
+when he is asked about something he no longer has in mind ("what did I ask you
+to call me?") the model searches it by words and gets up to 30 messages that
+hold them. The file stays small: 20 000 messages of a group are kept at most, a
+few megabytes. Once a day those over a month old are condensed, which leaves out
+stickers, laughter and what a message replied to and cuts the rest to 200
+characters, and those over a year old are deleted. All that is kept of a group
+is deleted when the bot leaves it. Telegram does not tell bots about deleted
+messages, so one deleted in the chat stays until its time comes.
+
+The model can also read the chat from a date on ("what did we talk about a year
+ago"): up to 80 messages, 400 characters of each. What is from before the bot
+began to write down comes from Telegram, in a supergroup and with `API_ID` and
+`API_HASH` set; it is sent to the model and not stored. He looks back at most
+three times for one answer, and each time costs one more request to the model.
+
+With `API_ID` and `API_HASH` set he is also told who is in the group, bots among
+them (the first hundred names and usernames, asked of Telegram once an hour),
+and these go to Anthropic too.
 
 ## UNO
 

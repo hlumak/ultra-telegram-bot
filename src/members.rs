@@ -4,6 +4,7 @@
 //! (Telegram's native protocol) with the same token and asks there.
 
 use std::collections::HashMap;
+use std::iter::successors;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -182,11 +183,7 @@ impl Members {
                     Some(other) => other.name().unwrap_or_default().to_owned(),
                     None => String::new(),
                 };
-                said.push(Said {
-                    at,
-                    author,
-                    text: text.to_owned(),
-                });
+                said.push(Said::by(&author, text, at));
             }
         }
         said.truncate(at_most);
@@ -289,9 +286,11 @@ impl Members {
 /// The search for the first message written at a moment or later, among
 /// those numbered from 1 to the newest.
 ///
-/// Messages are numbered in the order they came, so each answer narrows the
-/// search a hundredfold: a million messages take three. It ends within a
-/// hundred messages before the one looked for.
+/// Messages are numbered in the order they came. The first question goes back
+/// from the newest in growing steps, since most of what is looked for was said
+/// lately: the last thousand messages take one answer. Each answer after that
+/// narrows the search a hundredfold: a million messages take three. It ends
+/// within a hundred messages before the one looked for.
 struct Search {
     /// The message looked for is one of `low..=high`; `high` is one past the
     /// newest message if there is none.
@@ -299,6 +298,8 @@ struct Search {
     high: i32,
     /// The moment, in seconds of Unix time.
     since: i64,
+    /// Whether nothing has been asked yet.
+    fresh: bool,
 }
 
 impl Search {
@@ -307,19 +308,33 @@ impl Search {
             low: 1,
             high: newest.saturating_add(1),
             since,
+            fresh: true,
         }
     }
 
     /// The ids of the messages to ask about next. `None` once the search is over.
     fn asks(&self) -> Option<Vec<i32>> {
         let step = (self.high - self.low) / AT_ONCE;
-        (step > 0).then(|| (0..AT_ONCE).map(|nth| self.low + nth * step).collect())
+        if step == 0 {
+            return None;
+        }
+        if self.fresh {
+            let back = successors(Some(AT_ONCE), |back| back.checked_add(back / 10));
+            let ids = back.map(|back| self.high - back);
+            return Some(
+                ids.take_while(|id| *id >= self.low)
+                    .take(AT_ONCE as usize)
+                    .collect(),
+            );
+        }
+        Some((0..AT_ONCE).map(|nth| self.low + nth * step).collect())
     }
 
     /// Narrows the search by when the messages asked about were written:
     /// `found` holds the id and the moment of each that is not deleted.
     /// `false` if all of them are, which leaves nothing to go on.
     fn narrow(&mut self, found: &[(i32, i64)]) -> bool {
+        self.fresh = false;
         let earlier = (found.iter().filter(|(_, at)| *at < self.since))
             .map(|(id, _)| *id)
             .max();
@@ -366,6 +381,20 @@ mod tests {
         let (found, asked) = looked_for(1_000_000, 4_567_890);
         assert!((456_689..=456_789).contains(&found), "{found}");
         assert!(asked <= 4, "asked {asked} times");
+    }
+
+    #[test]
+    fn a_recent_moment_is_found_in_one_answer() {
+        // People ask about today far more often than about last year, and
+        // Telegram makes a bot that asks for many messages wait.
+        for back in [150, 900, 990] {
+            let id = 1_000_000 - back;
+            let (found, asked) = looked_for(1_000_000, i64::from(id) * 10);
+            assert!((id - 100..=id).contains(&found), "{found} for {id}");
+            assert_eq!(asked, 1, "{back} back");
+        }
+        let (_, asked) = looked_for(1_000_000, 9_900_000);
+        assert!(asked <= 2, "asked {asked} times");
     }
 
     #[test]

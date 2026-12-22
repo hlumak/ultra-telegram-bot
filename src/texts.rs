@@ -23,7 +23,8 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 
 /// HTML. A line of `ABOUT` for a bot that has Трохим in it.
 const ABOUT_TALK: &str = "💬 Трохим — покличте його на ім'я або дайте відповідь на його \
-повідомлення, і він скаже, що думає.";
+повідомлення, і він скаже, що думає. Він записує, що пишуть у чаті, щоб потім згадати, коли \
+спитаєте.";
 
 /// HTML. A line of `ABOUT` for a bot that has the game of UNO in it.
 const ABOUT_UNO: &str = "🃏 /uno — зіграти в УНО всією групою";
@@ -206,6 +207,8 @@ pub const NO_TAG_MESSAGE: &str = "Повідомлення для тегуван
 /// HTML; `{link}` is the address of the pack.
 pub const HAS_PACK: &str = "Стікерпак: <a href=\"{link}\">відкрити</a>";
 pub const NO_PACK: &str = "Стікерпак: немає";
+/// `{count}` is how many.
+pub const HOLDS_SAID: &str = "Повідомлень у пам'яті Трохима: {count}";
 pub const REMOVE_BUTTON_PERSON: &str = "🗑 Прибрати зі списку";
 pub const REMOVE_AND_LEAVE_BUTTON: &str = "🗑 Прибрати й вийти";
 pub const BACK: &str = "⬅ Назад";

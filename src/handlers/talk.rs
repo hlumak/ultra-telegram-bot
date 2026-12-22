@@ -1,8 +1,9 @@
 //! Трохим in a group: remembers what is said and answers when he is called.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use frankenstein::AsyncTelegramApi;
 use frankenstein::methods::SetMessageReactionParams;
 use frankenstein::types::{
@@ -18,11 +19,10 @@ use crate::frames;
 use crate::handlers::access;
 use crate::handlers::download::text_of;
 use crate::llm::{Call, Llm, Reply, Step};
-use crate::members::Members;
 use crate::pictures;
 use crate::telegram::{self, Target, is_group, reply_plain, with_chat_action};
 use crate::texts;
-use crate::trokhym::{self, Memory, Outgoing, Replied, Said, Scene};
+use crate::trokhym::{self, Found, Memory, Outgoing, Replied, Said, Scene};
 
 /// Remembers a plain message of a group and, when it calls Трохим, answers
 /// it. A failure is logged and the chat hears nothing: he is not worth an
@@ -42,6 +42,7 @@ pub async fn hear(app: &App, message: &Message) {
     let chat_id = message.chat.id;
     let replied = replied(app, message).await;
     let line = (talk.memory).hear(chat_id, message.message_id, &name, &shown, replied.as_ref());
+    write_down(app, talk, message).await;
     let mut heard = Heard {
         name,
         shown,
@@ -65,7 +66,7 @@ pub async fn hear(app: &App, message: &Message) {
         if let Some((turn, farewell)) = talk.memory.farewell(chat_id, now) {
             info!(chat = chat_id, "Трохим has had his answers for the hour");
             let _speaking = turn.lock().await;
-            leave(app, talk, message, farewell).await;
+            excuse(app, talk, message, farewell).await;
         }
         return;
     };
@@ -83,6 +84,7 @@ pub async fn hear(app: &App, message: &Message) {
         Err(error) => {
             talk.memory.uncount(chat_id, now);
             error!(chat = chat_id, "Трохим could not answer: {error:#}");
+            excuse(app, talk, message, trokhym::LOST).await;
         }
     }
 }
@@ -195,13 +197,79 @@ async fn is_his(app: &App, message: &Message) -> bool {
 
 /// Remembers `text`, which he said as the message `message_id`.
 async fn said(app: &App, talk: &Talk, chat_id: i64, message_id: i32, text: &str) {
-    talk.memory.said(chat_id, text);
+    let line = talk.memory.said(chat_id, text);
+    keep(app, chat_id, message_id, Said { at: now(), line }).await;
     if let Err(error) = app.store.add_answer(chat_id, message_id).await {
         error!(
             chat = chat_id,
             "an answer will not be known as his: {error:#}"
         );
     }
+}
+
+/// Writes down `message` as he remembers it, for him to find later.
+async fn write_down(app: &App, talk: &Talk, message: &Message) {
+    let (chat_id, message_id) = (message.chat.id, message.message_id);
+    if let Some(line) = talk.memory.line(chat_id, message_id) {
+        let at = i64::try_from(message.date).unwrap_or(i64::MAX);
+        keep(app, chat_id, message_id, Said { at, line }).await;
+    }
+}
+
+async fn keep(app: &App, chat_id: i64, message_id: i32, said: Said) {
+    if let Err(error) = app.store.write_down(chat_id, message_id, &said).await {
+        error!(chat = chat_id, "a message was not written down: {error:#}");
+    }
+}
+
+/// Reminds him of what was said in the groups before the bot restarted.
+pub async fn recall(app: &App) {
+    let Some(talk) = &app.talk else {
+        return;
+    };
+    let recalled = async {
+        for chat_id in app.store.talking_chats().await? {
+            let said = app.store.last_said(chat_id, trokhym::REMEMBERED).await?;
+            talk.memory.recall(chat_id, said);
+        }
+        anyhow::Ok(())
+    };
+    if let Err(error) = recalled.await {
+        error!("what was said before the restart is not recalled: {error:#}");
+    }
+}
+
+/// How often what is written down is tidied up.
+const BETWEEN_TIDYINGS: Duration = Duration::from_hours(24);
+
+/// Tidies up what is written down, at once and every day after that.
+pub async fn tidy_daily(app: Arc<App>) {
+    let mut days = tokio::time::interval(BETWEEN_TIDYINGS);
+    loop {
+        days.tick().await;
+        match app.store.tidy_said(now()).await {
+            Ok(0) => {}
+            Ok(gone) => info!("let go of {gone} old messages"),
+            Err(error) => error!("old messages were not tidied up: {error:#}"),
+        }
+    }
+}
+
+/// Forgets what was said in the chat: the bot is in it no longer, or it goes
+/// on under another id.
+pub async fn forget(app: &App, chat_id: i64) {
+    if let Some(talk) = &app.talk {
+        talk.memory.forget(chat_id);
+    }
+    if let Err(error) = app.store.forget_said(chat_id).await {
+        error!(chat = chat_id, "a chat was not forgotten: {error:#}");
+    }
+}
+
+/// The moment it is, in seconds of Unix time.
+fn now() -> i64 {
+    (SystemTime::now().duration_since(UNIX_EPOCH))
+        .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// What `message` holds, in words: its text, after a mark that names what
@@ -252,16 +320,16 @@ async fn grin(app: &App, message: &Message) {
     }
 }
 
-/// Says that he leaves for a while, in answer to `message`.
-async fn leave(app: &App, talk: &Talk, message: &Message, farewell: &str) {
-    match reply_plain(&app.bot, message, farewell, Vec::new()).await {
-        Ok(sent) => said(app, talk, message.chat.id, sent, farewell).await,
-        Err(error) => warn!(chat = message.chat.id, "Трохим could not leave: {error}"),
+/// Says in answer to `message` why there is no answer.
+async fn excuse(app: &App, talk: &Talk, message: &Message, words: &str) {
+    match reply_plain(&app.bot, message, words, Vec::new()).await {
+        Ok(sent) => said(app, talk, message.chat.id, sent, words).await,
+        Err(error) => warn!(chat = message.chat.id, "Трохим could not say why: {error}"),
     }
 }
 
 /// How many times he reads the past of a chat for one answer.
-const LOOKUPS: usize = 2;
+const LOOKUPS: usize = 3;
 
 /// Asks the model for his answer to `message`, heard as `heard`, and sends
 /// it. `false` when he only said that he could not hear, which costs nothing.
@@ -277,23 +345,14 @@ async fn answer(app: &App, talk: &Talk, message: &Message, heard: &mut Heard) ->
         return Ok(false);
     }
     let people = people(app, talk, chat_id).await;
-    let now = (SystemTime::now().duration_since(UNIX_EPOCH))
-        .map_or(0, |now| i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
     let scene = Scene {
         people: &people,
         transcript: &talk.memory.transcript(chat_id),
         own_words: &talk.memory.own_words(chat_id),
         to: &heard.line,
     };
-    let request = with_pictures(pictures, trokhym::request(now, &scene));
-    // Only a supergroup has a past that can be read.
-    let past = (app.members.as_ref())
-        .filter(|_| message.chat.type_field == ChatType::Supergroup)
-        .map(|members| Read {
-            members,
-            chat_id,
-            newest: message.message_id,
-        });
+    let request = with_pictures(pictures, trokhym::request(now(), &scene));
+    let past = Read { app, message };
     let reply = with_chat_action(
         &app.bot,
         Target::of(message),
@@ -362,6 +421,7 @@ async fn listen(
         }
     }
     heard.line = heard.retell(talk, message);
+    write_down(app, talk, message).await;
     Ok(())
 }
 
@@ -442,71 +502,125 @@ fn with_pictures(mut pictures: Vec<Value>, request: String) -> Value {
     Value::from(pictures)
 }
 
-/// His answer to `request`. With `past`, which gives what was said in the
-/// chat from a moment on, the model may read the chat before it answers.
-async fn spoken(llm: &Llm, request: Value, past: Option<impl Past>) -> Result<Reply> {
-    let Some(past) = past else {
-        return llm.reply(trokhym::PERSONA, request).await;
-    };
+/// His answer to `request`. The model may look into the `past` of the chat
+/// before it answers.
+async fn spoken(llm: &Llm, request: Value, past: impl Past) -> Result<Reply> {
     let tools = trokhym::tools();
     let mut messages = vec![json!({"role": "user", "content": request})];
+    let mut lookups = LOOKUPS;
 
-    for lookup in 0..=LOOKUPS {
-        let asking = Some((&tools, lookup < LOOKUPS));
+    loop {
+        let asking = Some((&tools, lookups > 0));
         let conversation = Value::from(messages.clone());
-        match llm.turn(trokhym::PERSONA, &conversation, asking).await? {
+        let (turn, calls) = match llm.turn(trokhym::PERSONA, &conversation, asking).await? {
             Step::Said(reply) => return Ok(reply),
-            Step::Asked { turn, calls } => {
-                let mut results = Vec::new();
-                for call in &calls {
-                    results.push(call.result(&read(&past, call).await));
-                }
-                messages.push(turn);
-                messages.push(json!({"role": "user", "content": results}));
+            Step::Asked { .. } if lookups == 0 => {
+                bail!("the model went on asking for the past instead of answering")
             }
+            Step::Asked { turn, calls } => (turn, calls),
+        };
+        lookups -= 1;
+
+        let mut told = Vec::new();
+        let mut readable = true;
+        for call in &calls {
+            let mut text = trokhym::PAST_UNREADABLE.to_owned();
+            // What failed once would only keep the chat waiting again.
+            if readable {
+                match read(&past, call).await {
+                    Ok(past) => text = past,
+                    Err(error) => {
+                        warn!("the past of a chat cannot be read: {error:#}");
+                        readable = false;
+                        lookups = 0;
+                    }
+                }
+            }
+            told.push((call, text));
         }
+        if lookups == 0
+            && let Some((_, text)) = told.last_mut()
+        {
+            *text = format!("{text}\n\n{}", trokhym::NO_MORE_PAST);
+        }
+        let results: Vec<Value> = (told.iter())
+            .map(|(call, text)| call.result(text))
+            .collect();
+        messages.push(turn);
+        messages.push(json!({"role": "user", "content": results}));
     }
-    bail!("the model went on asking for the past instead of answering")
 }
 
-/// What the tool the model asked for gives it. A failure is told to the
-/// model in his words: he answers either way.
-async fn read(past: &impl Past, call: &Call) -> String {
-    let since = (call.name == trokhym::READ_CHAT)
-        .then(|| trokhym::read_from(&call.input))
-        .flatten();
-    let Some(since) = since else {
-        return trokhym::NO_SUCH_DATE.to_owned();
-    };
-    match past.since(since).await {
-        Ok(said) => trokhym::past(&said),
-        Err(error) => {
-            warn!("the past of a chat cannot be read: {error:#}");
-            trokhym::PAST_UNREADABLE.to_owned()
+/// How long he waits for the past of a chat. Telegram makes a bot that asks
+/// for many messages wait half a minute, and the chat would wait with it.
+const PAST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the tool the model asked for gives it.
+async fn read(past: &impl Past, call: &Call) -> Result<String> {
+    let reading = async {
+        if call.name == trokhym::SEARCH_CHAT {
+            let words = trokhym::search_for(&call.input);
+            if words.is_empty() {
+                return Ok(trokhym::NO_WORDS.to_owned());
+            }
+            return Ok(trokhym::found(&past.with(&words).await?));
         }
-    }
+        match trokhym::read_from(&call.input) {
+            Some(since) => Ok(trokhym::past(&past.since(since).await?)),
+            None => Ok(trokhym::NO_SUCH_DATE.to_owned()),
+        }
+    };
+    (tokio::time::timeout(PAST_TIMEOUT, reading).await)
+        .context("Telegram takes too long to give it")?
 }
 
 /// What tells him the past of a chat.
 trait Past {
+    /// What was said with any of `words` in it.
+    fn with(&self, words: &[String]) -> impl Future<Output = Result<Found>> + Send;
     /// What was said from the moment `since` on, in seconds of Unix time.
     fn since(&self, since: i64) -> impl Future<Output = Result<Vec<Said>>> + Send;
 }
 
-/// The past of a supergroup, read from Telegram.
+/// The past of the group before `message`: what is written down of it and,
+/// from before that, what Telegram has.
 struct Read<'a> {
-    members: &'a Members,
-    chat_id: i64,
-    /// The id of the latest message of the chat.
-    newest: i32,
+    app: &'a App,
+    message: &'a Message,
 }
 
 impl Past for Read<'_> {
+    async fn with(&self, words: &[String]) -> Result<Found> {
+        let (chat_id, before) = (self.message.chat.id, self.message.message_id);
+        info!(
+            chat = chat_id,
+            words = words.len(),
+            "Трохим searches the past"
+        );
+        let store = &self.app.store;
+        let said = store.said_with(chat_id, words, before, trokhym::FOUND_AT_MOST);
+        Ok(Found {
+            said: said.await?,
+            since: store.first_said_at(chat_id).await?,
+        })
+    }
+
     async fn since(&self, since: i64) -> Result<Vec<Said>> {
-        info!(chat = self.chat_id, since, "Трохим reads the past");
-        (self.members)
-            .since(self.chat_id, since, self.newest, trokhym::PAST_AT_MOST)
-            .await
+        let (chat_id, before) = (self.message.chat.id, self.message.message_id);
+        let at_most = trokhym::PAST_AT_MOST;
+        let store = &self.app.store;
+        let first = store.first_said_at(chat_id).await?;
+        // Only a supergroup has a past that can be read from Telegram, which
+        // makes a bot that asks for much of it wait.
+        let supergroup = self.message.chat.type_field == ChatType::Supergroup;
+        let members = (self.app.members.as_ref())
+            .filter(|_| supergroup && first.is_none_or(|first| since < first));
+        let telegram = members.is_some();
+        info!(chat = chat_id, since, telegram, "Трохим reads the past");
+        match members {
+            Some(members) => members.since(chat_id, since, before, at_most).await,
+            None => store.said_since(chat_id, since, before, at_most).await,
+        }
     }
 }
 
@@ -553,7 +667,8 @@ impl Drop for Turn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use anyhow::Result;
     use frankenstein::types::Message;
@@ -561,7 +676,7 @@ mod tests {
 
     use super::{Past, spoken, with_pictures};
     use crate::llm::{Llm, Reply};
-    use crate::trokhym::Said;
+    use crate::trokhym::{Found, Said};
 
     use crate::pictures::Picture;
     use crate::testing::{
@@ -598,11 +713,18 @@ mod tests {
 
     impl Past for Told {
         fn since(&self, since: i64) -> impl Future<Output = Result<Vec<Said>>> + Send {
-            std::future::ready(Ok(vec![Said {
-                at: since,
-                author: "Влад".to_owned(),
-                text: "їду на море".to_owned(),
-            }]))
+            std::future::ready(Ok(vec![Said::by("Влад", "їду на море", since)]))
+        }
+
+        fn with(&self, words: &[String]) -> impl Future<Output = Result<Found>> + Send {
+            let line = format!("Влад: {}", words.join(" "));
+            std::future::ready(Ok(Found {
+                said: vec![Said {
+                    at: 1_700_000_000,
+                    line,
+                }],
+                since: None,
+            }))
         }
     }
 
@@ -627,9 +749,7 @@ mod tests {
     async fn he_reads_the_past_the_model_asks_for_and_answers_from_it() {
         let server = serve(vec![ASKS, ANSWER]).await;
 
-        let reply = spoken(&llm(&server), "що було".into(), Some(Told))
-            .await
-            .unwrap();
+        let reply = spoken(&llm(&server), "що було".into(), Told).await.unwrap();
 
         assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
         let requests = server.requests();
@@ -650,28 +770,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn he_reads_the_past_twice_at_most() {
-        let server = serve(vec![ASKS, ASKS, ANSWER]).await;
+    async fn he_searches_the_past_for_the_words_the_model_gives() {
+        const SEARCHES: (u16, &str) = (
+            200,
+            r#"{"content":[
+                {"type":"tool_use","id":"toolu_1","name":"search_chat","input":{"words":["Царь","клич"]}},
+                {"type":"tool_use","id":"toolu_2","name":"search_chat","input":{"words":[]}}
+            ],"stop_reason":"tool_use"}"#,
+        );
+        let server = serve(vec![SEARCHES, ANSWER]).await;
 
-        let reply = spoken(&llm(&server), "що було".into(), Some(Told))
+        spoken(&llm(&server), "як мене звати".into(), Told)
+            .await
+            .unwrap();
+
+        let requests = server.requests();
+        assert_eq!(body(&requests[0])["tools"][1]["name"], "search_chat");
+        let results = &body(&requests[1])["messages"][2]["content"];
+        assert_eq!(results[0]["content"], "2023-11-15 00:13 Влад: царь клич");
+        assert_eq!(results[1]["content"], trokhym::NO_WORDS);
+    }
+
+    #[tokio::test]
+    async fn he_reads_the_past_three_times_at_most() {
+        let server = serve(vec![ASKS, ASKS, ASKS, ANSWER]).await;
+
+        let reply = spoken(&llm(&server), "що було".into(), Told).await.unwrap();
+
+        assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
+        let requests = server.requests();
+        assert_eq!(body(&requests[2])["tool_choice"]["type"], "auto");
+        assert_eq!(body(&requests[3])["tool_choice"]["type"], "none");
+        // Not told so, the model waits for one more reading and says nothing.
+        let told = |request: usize, message: usize| {
+            let messages = &body(&requests[request])["messages"];
+            messages[message]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(trokhym::NO_MORE_PAST)
+        };
+        assert!(!told(2, 4));
+        assert!(told(3, 6));
+    }
+
+    /// A past Telegram does not give, and how many times it was asked for.
+    #[derive(Default)]
+    struct Refused(AtomicUsize);
+
+    impl Past for &Refused {
+        fn since(&self, _: i64) -> impl Future<Output = Result<Vec<Said>>> + Send {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Err(anyhow::anyhow!("refused")))
+        }
+
+        fn with(&self, _: &[String]) -> impl Future<Output = Result<Found>> + Send {
+            std::future::ready(Err(anyhow::anyhow!("refused")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_past_that_cannot_be_read_is_not_asked_for_again() {
+        const ASKS_TWICE: (u16, &str) = (
+            200,
+            r#"{"content":[
+                {"type":"tool_use","id":"toolu_1","name":"read_chat","input":{"date":"2023-11-15"}},
+                {"type":"tool_use","id":"toolu_2","name":"read_chat","input":{"date":"2023-11-16"}}
+            ],"stop_reason":"tool_use"}"#,
+        );
+        let server = serve(vec![ASKS_TWICE, ANSWER]).await;
+        let past = Refused::default();
+
+        let reply = spoken(&llm(&server), "що було".into(), &past)
             .await
             .unwrap();
 
         assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
-        let requests = server.requests();
-        assert_eq!(body(&requests[1])["tool_choice"]["type"], "auto");
-        assert_eq!(body(&requests[2])["tool_choice"]["type"], "none");
+        assert_eq!(past.0.load(Ordering::Relaxed), 1);
+        let request = body(&server.requests()[1]);
+        assert_eq!(request["tool_choice"]["type"], "none");
+        // The API takes no turn in which a call is left without its result.
+        let results = request["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let told = result["content"].as_str().unwrap();
+            assert!(told.starts_with(trokhym::PAST_UNREADABLE), "{told}");
+        }
+    }
+
+    /// A past that Telegram makes the bot wait for.
+    struct Slow;
+
+    impl Past for Slow {
+        fn since(&self, _: i64) -> impl Future<Output = Result<Vec<Said>>> + Send {
+            std::future::pending()
+        }
+
+        fn with(&self, _: &[String]) -> impl Future<Output = Result<Found>> + Send {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_past_that_takes_too_long_is_given_up_on() {
+        let call = crate::llm::Call {
+            id: "toolu_1".to_owned(),
+            name: trokhym::READ_CHAT.to_owned(),
+            input: json!({"date": "2023-11-15"}),
+        };
+        let read = tokio::time::timeout(Duration::from_secs(11), super::read(&Slow, &call)).await;
+
+        assert!(read.expect("he waits on").is_err());
     }
 
     #[tokio::test]
-    async fn without_a_past_to_read_the_model_is_given_no_tools() {
-        let server = serve(vec![ANSWER]).await;
+    async fn whoever_he_could_not_answer_is_told_so() {
+        const EMPTY: (u16, &str) = (
+            200,
+            r#"{"content":[{"type":"thinking","thinking":"","signature":"s"}],"stop_reason":"end_turn"}"#,
+        );
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![EMPTY]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
 
-        spoken(&llm(&server), "що було".into(), None::<Told>)
-            .await
-            .unwrap();
+        app.handle(group_message("Трохиме, ти тут?")).await;
 
-        assert!(body(&server.requests()[0]).get("tools").is_none());
+        let requests = telegram.requests();
+        assert_eq!(requests.len(), 1);
+        let sent = body(&requests[0]);
+        assert_eq!(sent["text"], trokhym::LOST);
+        assert_eq!(sent["reply_parameters"]["message_id"], 7);
     }
 
     /// What the model was asked in its request number `index`.
@@ -707,6 +935,115 @@ mod tests {
         let system = &body(&llm.requests()[0])["system"];
         assert_eq!(system[0]["text"], trokhym::PERSONA);
         assert!(asked(&llm, 0).contains("Ann: Трохиме, ти тут?"));
+    }
+
+    /// What is written down of the group -100.
+    async fn written_down(app: &crate::app::App) -> Vec<(i32, String)> {
+        app.store.last_said(-100, 10).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_is_said_is_written_down_with_his_answers_and_corrections() {
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![ANSWER]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+
+        app.handle(from(6, "превіт", "")).await;
+        app.handle_edit(from(6, "привіт", "")).await;
+        app.handle(group_message("Трохиме, ти тут?")).await;
+
+        let answer: Value = serde_json::from_str(SENT.1).unwrap();
+        let answer = i32::try_from(answer["result"]["message_id"].as_i64().unwrap()).unwrap();
+        let mut expected = vec![
+            (7, "Ann: Трохиме, ти тут?".to_owned()),
+            (8, "Bob: привіт".to_owned()),
+            (answer, "Трохим: Шо треба?".to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(written_down(&app).await, expected);
+        assert_eq!(
+            app.store.first_said_at(-100).await.unwrap(),
+            Some(1_700_000_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_down_without_him_or_outside_groups() {
+        let telegram = serve(vec![SENT, SENT]).await;
+        let llm = serve(vec![]).await;
+        let rates = serve(vec![]).await;
+        let (without_him, _dir) = app(&telegram, &rates).await;
+        without_him.handle(group_message("привіт")).await;
+        assert_eq!(written_down(&without_him).await, []);
+
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+        app.handle(private_message("привіт")).await;
+        assert_eq!(app.store.talking_chats().await.unwrap(), [0_i64; 0]);
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_he_goes_on_from_what_was_written_down() {
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![ANSWER]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+        for (id, line) in [(1, "Bob: клич мене Царь"), (2, "Трохим: Добре, Царь.")]
+        {
+            let said = Said {
+                at: 1_600_000_000,
+                line: line.to_owned(),
+            };
+            app.store.write_down(-100, id, &said).await.unwrap();
+        }
+
+        super::recall(&app).await;
+        app.handle(group_message("Трохиме, ти тут?")).await;
+
+        let asked = asked(&llm, 0);
+        assert!(
+            asked.contains(
+                "<chat>\nBob: клич мене Царь\nТрохим: Добре, Царь.\nAnn: Трохиме, ти тут?\n</chat>"
+            ),
+            "{asked}"
+        );
+        assert!(asked.contains("<yours>\nДобре, Царь.\n</yours>"), "{asked}");
+    }
+
+    #[tokio::test]
+    async fn he_looks_into_what_was_written_down_when_the_model_asks() {
+        const LOOKS: (u16, &str) = (
+            200,
+            r#"{"content":[
+                {"type":"tool_use","id":"toolu_1","name":"search_chat","input":{"words":["клич"]}},
+                {"type":"tool_use","id":"toolu_2","name":"read_chat","input":{"date":"2020-09-13"}}
+            ],"stop_reason":"tool_use"}"#,
+        );
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![LOOKS, ANSWER]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+        for (id, line) in [(1, "Bob: клич мене Царь"), (2, "Bob: го в кіно")] {
+            let said = Said {
+                at: 1_600_000_000 + i64::from(id),
+                line: line.to_owned(),
+            };
+            app.store.write_down(-100, id, &said).await.unwrap();
+        }
+
+        app.handle(group_message("Трохиме, кого клич?")).await;
+
+        let results = body(&llm.requests()[1])["messages"][2]["content"].clone();
+        // What is being answered is no find.
+        assert_eq!(
+            results[0]["content"],
+            "2020-09-13 15:26 Bob: клич мене Царь\n\
+             (Пошук бачить повідомлення з 2020-09-13 15:26. Давніші читай за датою.)"
+        );
+        assert_eq!(
+            results[1]["content"],
+            "2020-09-13 15:26 Bob: клич мене Царь\n2020-09-13 15:26 Bob: го в кіно"
+        );
     }
 
     #[tokio::test]
@@ -1300,6 +1637,159 @@ mod tests {
         assert_eq!(telegram.requests(), NOTHING);
     }
 
+    /// A past in which nobody says what the model is looking for.
+    struct Chatter;
+
+    impl Past for Chatter {
+        fn since(&self, since: i64) -> impl Future<Output = Result<Vec<Said>>> + Send {
+            println!("  reads from {since}");
+            let lines = [
+                "шо по пиву",
+                "я на роботі",
+                "хто бачив мій зарядний",
+                "ахаха",
+                "го в кіно",
+            ];
+            let authors = ["Оля", "Макс", "Льоша", "Іра"];
+            let said = (0..80)
+                .map(|minute| since + minute * 60)
+                .zip(authors.into_iter().cycle().zip(lines.into_iter().cycle()))
+                .map(|(at, (author, text))| Said::by(author, text, at))
+                .collect();
+            std::future::ready(Ok(said))
+        }
+
+        fn with(&self, words: &[String]) -> impl Future<Output = Result<Found>> + Send {
+            println!("  searches for {words:?}");
+            std::future::ready(Ok(Found {
+                said: Vec::new(),
+                since: Some(1_797_951_600),
+            }))
+        }
+    }
+
+    /// Costs a dozen real requests, about ten cents:
+    /// `cargo test -- --ignored the_real_api_answers_when --nocapture`.
+    #[tokio::test]
+    #[ignore = "asks the real API, which needs a key and costs money"]
+    async fn the_real_api_answers_when_the_past_does_not_help() {
+        dotenvy::dotenv().ok();
+        let key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY is not set");
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| crate::llm::DEFAULT_MODEL.to_owned());
+        let llm = Llm::new(
+            reqwest::Client::new(),
+            crate::llm::ANTHROPIC.to_owned(),
+            key.trim().to_owned(),
+            model,
+        );
+        let line = "Льоша: трохим найди, как я сегодня вечером просил меня называть";
+        let scene = trokhym::Scene {
+            people: "Оля\nМакс\nЛьоша\nІра",
+            transcript: "Макс: шо по пиву\nЛьоша: трохим, ти сьогодні в ударі\n\
+                Трохим: Записую собі в резюме.\n\
+                Льоша: трохим найди, как я сегодня вечером просил меня называть",
+            to: line,
+            ..trokhym::Scene::default()
+        };
+        let request = Value::from(trokhym::request(1_797_968_700, &scene));
+
+        let ask = || spoken(&llm, request.clone(), Chatter);
+        let answers = tokio::join!(ask(), ask(), ask(), ask(), ask());
+        for answer in [answers.0, answers.1, answers.2, answers.3, answers.4] {
+            println!("  -> {answer:?}");
+            assert!(matches!(answer, Ok(Reply::Text(_))));
+        }
+    }
+
+    /// A chat as it is written down, which tells how it was looked into.
+    struct Written(crate::store::Store);
+
+    impl Past for &Written {
+        async fn with(&self, words: &[String]) -> Result<Found> {
+            println!("  searches for {words:?}");
+            let most = trokhym::FOUND_AT_MOST;
+            Ok(Found {
+                said: self.0.said_with(-100, words, i32::MAX, most).await?,
+                since: self.0.first_said_at(-100).await?,
+            })
+        }
+
+        async fn since(&self, since: i64) -> Result<Vec<Said>> {
+            println!("  reads from {since}");
+            let most = trokhym::PAST_AT_MOST;
+            self.0.said_since(-100, since, i32::MAX, most).await
+        }
+    }
+
+    /// Costs about fifteen real requests, about ten cents:
+    /// `cargo test -- --ignored the_real_api_finds --nocapture`.
+    #[tokio::test]
+    #[ignore = "asks the real API, which needs a key and costs money"]
+    async fn the_real_api_finds_what_a_person_asked_to_be_called() {
+        const NOW: i64 = 1_797_968_700;
+        dotenvy::dotenv().ok();
+        let key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY is not set");
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| crate::llm::DEFAULT_MODEL.to_owned());
+        let llm = Llm::new(
+            reqwest::Client::new(),
+            crate::llm::ANTHROPIC.to_owned(),
+            key.trim().to_owned(),
+            model,
+        );
+        let store = crate::store::Store::open(":memory:").await.unwrap();
+        let chatter = [
+            "Оля: шо по пиву",
+            "Макс: я на роботі",
+            "Іра: хто бачив мій зарядний",
+            "Макс: ахаха",
+            "Оля: го в кіно",
+        ];
+        for id in 1..400 {
+            let line = match id {
+                50 => "Льоша: трохим, с этого дня обращайся ко мне только Капитан",
+                51 => "Трохим: Єсть, Капітане, швабра вже в руках.",
+                _ => chatter[usize::try_from(id).unwrap() % chatter.len()],
+            };
+            let said = Said {
+                at: NOW - i64::from(400 - id) * 60,
+                line: line.to_owned(),
+            };
+            store.write_down(-100, id, &said).await.unwrap();
+        }
+        let past = Written(store);
+        let ask = async |line: &str| {
+            let scene = trokhym::Scene {
+                people: "Оля\nМакс\nЛьоша\nІра",
+                transcript: &format!("{}\n{line}", chatter.join("\n")),
+                to: line,
+                ..trokhym::Scene::default()
+            };
+            let request = Value::from(trokhym::request(NOW, &scene));
+            let answer = spoken(&llm, request, &past).await;
+            println!("{line}\n  -> {answer:?}");
+            let Ok(Reply::Text(answer)) = answer else {
+                panic!("no answer to {line}");
+            };
+            answer.to_lowercase()
+        };
+
+        let (first, second, third, ..) = tokio::join!(
+            ask("Льоша: трохим ты забыл как ко мне обращаться??"),
+            ask("Льоша: трохим, ти пам'ятаєш, як мене називати?"),
+            ask("Льоша: трохим, я ж просив називати мене інакше, згадай"),
+            ask("Оля: трохим, порадь фільм на вечір"),
+            ask("Макс: трохим шо думаєш про зиму"),
+        );
+        for answer in [first, second, third] {
+            assert!(
+                answer.contains("капит") || answer.contains("капіт"),
+                "{answer}"
+            );
+        }
+    }
+
     /// Costs two real requests and needs `ffmpeg` on the path:
     /// `cargo test -- --ignored the_real_api_sees --nocapture`.
     #[tokio::test]
@@ -1426,8 +1916,9 @@ mod tests {
         app.handle(from(6, "Трохим, а я?", "")).await;
 
         let requests = telegram.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(body(&requests[0])["text"], "Шо треба?");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(body(&requests[0])["text"], trokhym::LOST);
+        assert_eq!(body(&requests[1])["text"], "Шо треба?");
     }
 
     #[tokio::test]
