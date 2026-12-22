@@ -4,15 +4,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{error, info, warn};
 use uno_link::{Stage, TableAnswer, TableReport};
 
 use crate::bot::Bot;
+use crate::chat::{Chat, Line};
 use crate::files::Files;
-use crate::table::{Action, Refused, Table, View};
+use crate::table::{Action, History, Refused, Table, View};
 
 /// Pages one person may have open; one more closes the oldest.
 const PAGES_EACH: usize = 3;
@@ -24,6 +25,18 @@ const REMIND: Duration = Duration::from_mins(5);
 /// How long to wait before telling the bot again; doubles up to the longest.
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LONGEST_RETRY: Duration = Duration::from_secs(30);
+
+/// What a page asks for.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Asked {
+    /// What has happened in the game so far.
+    History,
+    /// To tell everybody at the table something.
+    Say { text: String },
+    #[serde(untagged)]
+    Act(Action),
+}
 
 /// What a page is told.
 #[derive(Debug, Serialize)]
@@ -39,6 +52,13 @@ pub enum ToPage {
         reason: uno_link::Refusal,
     },
     Table(Box<View>),
+    /// What has happened in the game, for the page that asked.
+    History(History),
+    /// What people say: all the lines that are kept, or a new one.
+    Chat {
+        all: bool,
+        lines: Vec<Line>,
+    },
     /// The move was not taken.
     Nope {
         reason: Refused,
@@ -76,9 +96,9 @@ enum ToRoom {
         pass: Pass,
         answer: oneshot::Sender<Seen>,
     },
-    Act {
+    Ask {
         page: u64,
-        action: Action,
+        asked: Asked,
     },
     Left {
         page: u64,
@@ -109,6 +129,7 @@ impl Room {
         let (report, reports) = watch::channel(table.report());
         let keeper = Keeper {
             table,
+            chat: Chat::default(),
             files,
             report,
             pages: Vec::new(),
@@ -131,9 +152,9 @@ impl Room {
         answered.await.ok()
     }
 
-    pub async fn act(&self, page: u64, action: Action) {
+    pub async fn ask(&self, page: u64, asked: Asked) {
         // A closed table has told the page so already.
-        let _ = self.0.send(ToRoom::Act { page, action }).await;
+        let _ = self.0.send(ToRoom::Ask { page, asked }).await;
     }
 
     pub async fn left(&self, page: u64) {
@@ -143,6 +164,8 @@ impl Room {
 
 struct Keeper {
     table: Table,
+    /// Not a part of the table, so that it is never saved with it.
+    chat: Chat,
     files: Arc<Files>,
     report: watch::Sender<TableReport>,
     pages: Vec<Page>,
@@ -189,17 +212,27 @@ impl Keeper {
         let now = Instant::now();
         match message {
             ToRoom::Enter { pass, answer } => self.let_in(pass, answer, now),
-            ToRoom::Act { page, action } => {
+            ToRoom::Ask { page, asked } => {
                 let Some(from) = self.pages.iter().find(|one| one.number == page) else {
                     return false;
                 };
-                match self.table.act(from.person, action, now) {
-                    Ok(()) => true,
-                    Err(reason) => {
-                        let _ = from.tell.try_send(ToPage::Nope { reason }.text());
-                        false
+                let done = match asked {
+                    Asked::Act(action) => self.table.act(from.person, action, now).map(|()| true),
+                    Asked::History => {
+                        let history = ToPage::History(self.table.history()).text();
+                        let told = from.tell.try_send(history).is_ok();
+                        return !told && self.see_off(page, now);
                     }
-                }
+                    Asked::Say { text } => {
+                        let name = self.table.name(from.person);
+                        let line = self.chat.say(from.person, name, &text, now);
+                        line.map(|line| line.is_some_and(|line| self.pass_on(line, now)))
+                    }
+                };
+                done.unwrap_or_else(|reason| {
+                    self.tell(page, &ToPage::Nope { reason });
+                    false
+                })
             }
             ToRoom::Left { page } => self.see_off(page, now),
             ToRoom::Unwanted => {
@@ -229,6 +262,8 @@ impl Keeper {
 
         let (tell, told) = mpsc::channel(PAGE_QUEUE);
         let _ = tell.try_send(ToPage::Welcome { key, you: person }.text());
+        let lines = self.chat.lines();
+        let _ = tell.try_send(ToPage::Chat { all: true, lines }.text());
         let page = self.next_page;
         self.next_page += 1;
         self.pages.push(Page {
@@ -256,16 +291,39 @@ impl Keeper {
     /// Shows everybody the table as they may see it.
     fn show(&mut self) {
         let now = Instant::now();
-        let mut stuck = Vec::new();
-        for page in &self.pages {
-            let view = ToPage::Table(Box::new(self.table.view(page.person, now)));
-            if page.tell.try_send(view.text()).is_err() {
-                stuck.push(page.number);
-            }
+        self.tell_all(now, |table, page| {
+            ToPage::Table(Box::new(table.view(page.person, now))).text()
+        });
+    }
+
+    /// Lets everybody hear a line. Returns whether somebody was seen off.
+    fn pass_on(&mut self, line: Line, now: Instant) -> bool {
+        let news = ToPage::Chat {
+            all: false,
+            lines: vec![line],
+        };
+        let news = news.text();
+        self.tell_all(now, |_, _| news.clone())
+    }
+
+    fn tell(&self, page: u64, what: &ToPage) {
+        if let Some(page) = self.pages.iter().find(|one| one.number == page) {
+            let _ = page.tell.try_send(what.text());
         }
-        for page in stuck {
-            self.see_off(page, now);
+    }
+
+    /// Tells every page something and sees off those that do not take it.
+    /// Returns whether there were any.
+    fn tell_all(&mut self, now: Instant, what: impl Fn(&Table, &Page) -> String) -> bool {
+        let table = &self.table;
+        let stuck: Vec<u64> = (self.pages.iter())
+            .filter(|page| page.tell.try_send(what(table, page)).is_err())
+            .map(|page| page.number)
+            .collect();
+        for page in &stuck {
+            self.see_off(*page, now);
         }
+        !stuck.is_empty()
     }
 }
 
@@ -298,5 +356,64 @@ async fn tell_bot(bot: Bot, mut reports: watch::Receiver<TableReport>, room: Roo
                 retry = (retry * 2).min(LONGEST_RETRY);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::Value;
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::time::Instant;
+
+    use super::{Asked, Keeper, PAGE_QUEUE, Pass, Seen, ToRoom};
+    use crate::chat::Chat;
+    use crate::files::Files;
+    use crate::table::Table;
+
+    fn enter(keeper: &mut Keeper, id: u64) -> Seen {
+        let (answer, mut answered) = oneshot::channel();
+        let name = format!("P{id}");
+        let pass = Pass::Person { id, name };
+        assert!(keeper.hear(ToRoom::Enter { pass, answer }));
+        answered.try_recv().unwrap()
+    }
+
+    fn say(keeper: &mut Keeper, page: u64) -> bool {
+        let text = "hey".to_owned();
+        let asked = Asked::Say { text };
+        keeper.hear(ToRoom::Ask { page, asked })
+    }
+
+    fn last(told: &mut mpsc::Receiver<String>) -> Value {
+        let last = std::iter::from_fn(|| told.try_recv().ok()).last();
+        serde_json::from_str(&last.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_page_that_takes_no_chat_is_seen_off() {
+        let folder = tempfile::tempdir().unwrap();
+        let table = Table::open("code".to_owned(), None, 1, Instant::now());
+        let mut keeper = Keeper {
+            report: watch::channel(table.report()).0,
+            table,
+            chat: Chat::default(),
+            files: Arc::new(Files::open(folder.path().to_owned()).await.unwrap()),
+            pages: Vec::new(),
+            next_page: 0,
+        };
+        let mut ann = enter(&mut keeper, 1);
+        let bob = enter(&mut keeper, 2);
+        while bob.told.len() < PAGE_QUEUE {
+            keeper.show();
+            last(&mut ann.told);
+        }
+        assert!(say(&mut keeper, ann.page), "the others have to see it");
+        assert_eq!(last(&mut ann.told)["lines"][0]["text"], "hey");
+        assert_eq!(keeper.pages.len(), 1);
+        assert!(!say(&mut keeper, bob.page), "Bob is not here any more");
+        assert!(!say(&mut keeper, ann.page), "a line is no change");
+        assert_eq!(last(&mut ann.told)["type"], "chat");
     }
 }
