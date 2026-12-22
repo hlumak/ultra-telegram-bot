@@ -60,12 +60,9 @@ pub struct Table {
     /// When the turn, the lobby or the result ends.
     #[serde(skip)]
     ends_at: Option<Instant>,
-    /// When whoever forgot "УНО!" may be caught.
+    /// Until when those who have just forgotten "УНО!" cannot be caught yet.
     #[serde(skip)]
-    catch_at: Option<Instant>,
-    /// Whether that moment has come.
-    #[serde(skip)]
-    catchable: bool,
+    head_starts: HashMap<u64, Instant>,
     #[serde(skip, default = "random")]
     rng: Rng,
 }
@@ -210,7 +207,7 @@ struct Play {
     /// The card just drawn, when the person decides whether to play it.
     drawn: Option<Card>,
     may_call: bool,
-    /// Whom the person may catch without "УНО!".
+    /// Whom the person may catch without "УНО!": who forgot first, if several did.
     catch: Option<u64>,
 }
 
@@ -276,8 +273,7 @@ impl Table {
             here: HashMap::new(),
             away: HashMap::new(),
             ends_at: Some(now + LOBBY_OPEN),
-            catch_at: None,
-            catchable: false,
+            head_starts: HashMap::new(),
             rng: random(),
         }
     }
@@ -292,7 +288,8 @@ impl Table {
                 LOBBY_OPEN
             }
             Stage::Playing { game } => {
-                self.catch_at = game.exposed().map(|_| now + HEAD_START);
+                let forgot = game.forgot().iter();
+                self.head_starts = forgot.map(|id| (*id, now + HEAD_START)).collect();
                 TURN
             }
             Stage::Finished => RESULT_KEPT,
@@ -378,11 +375,7 @@ impl Table {
             Action::Pass { step } => self.move_in_step(id, step, Move::Pass, now),
             Action::Uno => self.make(id, Move::Uno, now),
             Action::Catch { player } => {
-                let forgot = match &self.stage {
-                    Stage::Playing { game } => game.exposed() == Some(player),
-                    _ => false,
-                };
-                if forgot && self.catch_at.is_some_and(|at| now < at) {
+                if self.head_starts.get(&player).is_some_and(|at| now < *at) {
                     return Err(Refused::TooSoon);
                 }
                 self.make(id, Move::Catch { player }, now)
@@ -403,10 +396,9 @@ impl Table {
             away.retain(|_, since| now < *since + SEAT_KEPT);
             changed |= seats.len() != before;
         }
-        if !self.catchable && self.catch_at.is_some_and(|at| now >= at) {
-            self.catchable = true;
-            changed = true;
-        }
+        let before = self.head_starts.len();
+        self.head_starts.retain(|_, at| now < *at);
+        changed |= self.head_starts.len() != before;
         if self.ends_at.is_some_and(|at| now >= at) {
             changed = true;
             if let Stage::Playing { game } = &mut self.stage {
@@ -426,8 +418,8 @@ impl Table {
             return None;
         }
         let seats = self.away.values().map(|since| *since + SEAT_KEPT);
-        let catch = self.catch_at.filter(|_| !self.catchable);
-        seats.chain(catch).chain(self.ends_at).min()
+        let catches = self.head_starts.values().copied();
+        seats.chain(catches).chain(self.ends_at).min()
     }
 
     /// What the person `id` may see.
@@ -620,12 +612,16 @@ impl Table {
         if turn_is_over {
             self.step += 1;
             self.ends_at = Some(now + TURN);
-            // Whoever forgot "УНО!" did so with the card that ended this turn.
-            self.catch_at = game.exposed().map(|_| now + HEAD_START);
-            self.catchable = false;
-        } else if game.exposed().is_none() {
-            self.catch_at = None;
-            self.catchable = false;
+        }
+        let forgot = game.forgot();
+        self.head_starts.retain(|id, _| forgot.contains(id));
+        for event in &self.events {
+            // One forgets "УНО!" with the card one plays.
+            if let Event::Played { player, .. } = event
+                && forgot.contains(player)
+            {
+                self.head_starts.insert(*player, now + HEAD_START);
+            }
         }
         if game.is_over() {
             self.places = (game.places().into_iter())
@@ -638,7 +634,7 @@ impl Table {
                 .collect();
             self.stage = Stage::Finished;
             self.ends_at = Some(now + RESULT_KEPT);
-            self.catch_at = None;
+            self.head_starts.clear();
         }
     }
 
@@ -679,7 +675,8 @@ impl Table {
                 .collect(),
             drawn: game.drawn().filter(|_| game.turn() == Some(id)),
             may_call: game.may_call(id),
-            catch: (game.exposed()).filter(|forgot| playing && self.catchable && *forgot != id),
+            catch: (game.forgot().iter().copied())
+                .find(|forgot| playing && *forgot != id && !self.head_starts.contains_key(forgot)),
         }
     }
 }
@@ -1094,6 +1091,88 @@ mod tests {
         table.act(CAT, catch, later).unwrap();
         assert_eq!(table.seen(BOB, later)["catch"], Value::Null);
         assert_eq!(table.game().players()[0].hand.len(), 3);
+    }
+
+    #[test]
+    fn each_who_forgot_has_two_seconds_of_their_own() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2"], &["r3", "g3", "g4"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        let catch = |player| Action::Catch { player };
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table
+            .act(BOB, table.card(BOB, "r2"), now + secs(1))
+            .unwrap();
+        assert_eq!(table.wake_at(), Some(now + secs(2)), "Bob delays nothing");
+
+        let later = now + secs(2);
+        assert!(table.tick(later));
+        assert_eq!(table.seen(CAT, later)["catch"], ANN);
+        assert_eq!(table.seen(ANN, later)["catch"], Value::Null);
+        assert_eq!(table.act(CAT, catch(BOB), later), Err(Refused::TooSoon));
+        assert_eq!(table.wake_at(), Some(now + secs(3)));
+        // Cat's own move takes nothing from either.
+        table.act(CAT, table.card(CAT, "r3"), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], ANN);
+
+        let later = now + secs(3);
+        assert!(table.tick(later));
+        assert_eq!(table.wake_at(), Some(now + secs(62)), "the turn goes on");
+        assert_eq!(table.seen(CAT, later)["catch"], ANN, "who forgot first");
+        assert_eq!(table.seen(ANN, later)["catch"], BOB);
+        assert_eq!(table.seen(BOB, later)["catch"], ANN);
+        assert_eq!(table.seen(ANN, later)["may_call"], true);
+        table.act(CAT, catch(ANN), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], BOB);
+        table.act(ANN, catch(BOB), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], Value::Null);
+        let nobody = Err(Refused::Rules(rules::Refused::NobodyToCatch));
+        assert_eq!(table.act(CAT, catch(BOB), later), nobody);
+    }
+
+    #[test]
+    fn whoever_does_not_play_catches_nobody() {
+        let now = Instant::now();
+        let hands: [&[&str]; 4] = [&["r1"], &["r2", "y2"], &["r3", "g3", "g4"], &["b1", "b2"]];
+        let staged = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let mut table = playing(staged, now);
+        table.enter(9, "Watcher".to_owned(), now);
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table.act(BOB, table.card(BOB, "r2"), now).unwrap();
+        let later = now + secs(2);
+        table.tick(later);
+        assert_eq!(table.seen(CAT, later)["catch"], BOB);
+        for id in [ANN, 9] {
+            assert_eq!(table.seen(id, later)["catch"], Value::Null);
+            assert_eq!(
+                table.act(id, Action::Catch { player: BOB }, later),
+                Err(Refused::Rules(rules::Refused::NotPlaying))
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_restart_all_who_forgot_have_a_moment_again() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2"], &["y3", "g3", "g4"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table.act(BOB, table.card(BOB, "r2"), now).unwrap();
+        table.tick(now + secs(2));
+
+        let written = serde_json::to_string(&table).unwrap();
+        let read: Table = serde_json::from_str(&written).unwrap();
+        let back = now + secs(500);
+        let mut read = read.restored(back);
+        assert_eq!(read.seen(CAT, back)["catch"], Value::Null);
+        for player in [ANN, BOB] {
+            let catch = Action::Catch { player };
+            assert_eq!(read.act(CAT, catch, back), Err(Refused::TooSoon));
+        }
+        assert_eq!(read.wake_at(), Some(back + secs(2)));
+        assert!(read.tick(back + secs(2)));
+        assert_eq!(read.seen(CAT, back + secs(2))["catch"], ANN);
+        assert_eq!(read.seen(ANN, back + secs(2))["catch"], BOB);
     }
 
     /// The cards named anywhere in what somebody sees.

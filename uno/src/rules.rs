@@ -2,7 +2,7 @@
 //! game says when a turn has run out.
 
 use fastrand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cards::{Card, Color, Face, new_deck};
 
@@ -56,6 +56,20 @@ impl Default for Rules {
     }
 }
 
+/// Reads a list, or the one or nobody that older saves have in its place.
+fn one_or_more<'de, D: Deserializer<'de>>(saved: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        One(Option<u64>),
+        More(Vec<u64>),
+    }
+    Ok(match Saved::deserialize(saved)? {
+        Saved::One(one) => one.into_iter().collect(),
+        Saved::More(all) => all,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Player {
     pub id: u64,
@@ -103,8 +117,10 @@ pub struct Game {
     clockwise: bool,
     /// The card drawn in this turn, while the player decides whether to play it.
     drawn: Option<Card>,
-    /// Who has one card left and did not say so.
-    exposed: Option<u64>,
+    /// Those who have one card left and did not say so, who forgot first at
+    /// the front. An older save names one of them at most, as `exposed`.
+    #[serde(default, alias = "exposed", deserialize_with = "one_or_more")]
+    forgot: Vec<u64>,
     #[serde(default)]
     over: bool,
     #[serde(default = "Rules::classic")]
@@ -242,7 +258,7 @@ impl Game {
             turn: 0,
             clockwise: true,
             drawn: None,
-            exposed: None,
+            forgot: Vec::new(),
             over: false,
             rules,
             owed: 0,
@@ -323,7 +339,7 @@ impl Game {
         let seat = self.turn;
         let player = self.players[seat].id;
         let mut events = vec![Event::TimedOut { player }];
-        self.exposed = None;
+        self.settle(player);
         self.players[seat].missed += 1;
         if self.players[seat].missed >= MISSES {
             events.extend(self.leave(seat));
@@ -375,7 +391,7 @@ impl Game {
                 return true;
             }
         }
-        !self.over && self.exposed == Some(player)
+        !self.over && self.forgot.contains(&player)
     }
 
     /// The players from first to last: the place, who took it and the cards
@@ -446,9 +462,10 @@ impl Game {
         self.drawn
     }
 
+    /// Who may be caught without "УНО!", whoever forgot first at the front.
     #[must_use]
-    pub fn exposed(&self) -> Option<u64> {
-        self.exposed
+    pub fn forgot(&self) -> &[u64] {
+        &self.forgot
     }
 
     #[must_use]
@@ -486,7 +503,7 @@ impl Game {
         }
         let color = card.color().or(choice).ok_or(Refused::NeedsColor)?;
 
-        self.exposed = None;
+        self.settle(player);
         self.color = color;
         self.pile.push(card);
         let hand = &mut self.players[seat].hand;
@@ -513,7 +530,7 @@ impl Game {
         if left == 0 {
             self.finish(seat, &mut events);
         } else if left == 1 && !self.players[seat].called {
-            self.exposed = Some(player);
+            self.forgot.push(player);
         }
 
         let next = self.after(seat);
@@ -540,7 +557,7 @@ impl Game {
             return Err(Refused::AlreadyDrew);
         }
         let seat = self.turn;
-        self.exposed = None;
+        self.settle(self.players[seat].id);
         self.players[seat].missed = 0;
         let mut events = Vec::new();
         if self.owed > 0 {
@@ -572,21 +589,24 @@ impl Game {
             return Err(Refused::NothingToCall);
         }
         self.players[seat].called = true;
-        if self.exposed == Some(player) {
-            self.exposed = None;
-        }
+        self.settle(player);
         Ok(vec![Event::Called { player }])
     }
 
     fn catch(&mut self, player: u64, by: usize, rng: &mut Rng) -> Result<Vec<Event>, Refused> {
         let by = self.players[by].id;
         let seat = (self.seat(player))
-            .filter(|_| self.exposed == Some(player) && player != by)
+            .filter(|_| self.forgot.contains(&player) && player != by)
             .ok_or(Refused::NobodyToCatch)?;
-        self.exposed = None;
+        self.settle(player);
         let mut events = vec![Event::Caught { player, by }];
         self.give(seat, CAUGHT, &mut events, rng);
         Ok(events)
+    }
+
+    /// It is too late to catch `player`, or there is nothing left to catch them at.
+    fn settle(&mut self, player: u64) {
+        self.forgot.retain(|forgot| *forgot != player);
     }
 
     /// Takes a player out of the game; their cards go under the deck.
@@ -598,9 +618,7 @@ impl Game {
         let hand = std::mem::take(&mut player.hand);
         let events = vec![Event::Out { player: player.id }];
         self.deck.splice(0..0, hand);
-        if self.exposed == Some(self.players[seat].id) {
-            self.exposed = None;
-        }
+        self.settle(self.players[seat].id);
 
         let had_the_turn = seat == self.turn;
         if had_the_turn {
@@ -689,8 +707,12 @@ impl Game {
         let player = &mut self.players[seat];
         player.called = false;
         player.hand.extend(&given);
+        let (player, held) = (player.id, player.hand.len());
+        if held != 1 {
+            self.settle(player);
+        }
         events.push(Event::Drew {
-            player: player.id,
+            player,
             count: given.len(),
         });
         given.last().copied()
@@ -772,7 +794,7 @@ pub(crate) mod staged {
             turn: 0,
             clockwise: true,
             drawn: None,
-            exposed: None,
+            forgot: Vec::new(),
             over: false,
             rules: Rules::CLASSIC,
             owed: 0,
@@ -794,6 +816,7 @@ mod tests {
     const ANN: u64 = 1;
     const BOB: u64 = 2;
     const CAT: u64 = 3;
+    const NOBODY: [u64; 0] = [];
 
     impl Game {
         /// The card of `player` with this short name.
@@ -1079,7 +1102,7 @@ mod tests {
         );
         assert_eq!(game.make(ANN, Move::Uno), Err(Refused::NothingToCall));
         game.put(ANN, "r1").unwrap();
-        assert_eq!(game.exposed(), None);
+        assert_eq!(game.forgot(), NOBODY);
         assert_eq!(
             game.make(BOB, Move::Catch { player: ANN }),
             Err(Refused::NobodyToCatch)
@@ -1090,11 +1113,11 @@ mod tests {
     fn uno_may_be_said_after_the_card_until_somebody_catches() {
         let mut game = game(&[&["r1", "b1"], &["y1", "y2"], &["y3"]], "r7", &[]);
         game.put(ANN, "r1").unwrap();
-        assert_eq!(game.exposed(), Some(ANN));
+        assert_eq!(game.forgot(), [ANN]);
         let mut caught = game.clone();
 
         game.make(ANN, Move::Uno).unwrap();
-        assert_eq!(game.exposed(), None);
+        assert_eq!(game.forgot(), NOBODY);
 
         assert_eq!(
             caught.make(ANN, Move::Catch { player: ANN }),
@@ -1121,15 +1144,106 @@ mod tests {
     }
 
     #[test]
-    fn nobody_is_caught_once_the_next_player_has_moved() {
-        let mut game = game(&[&["r1", "b1"], &["r2", "y2", "y4"], &["y3"]], "r7", &[]);
+    fn whoever_forgot_may_be_caught_until_their_own_next_move() {
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2", "y4"], &["y3", "g3"]];
+        let mut game = game(&hands, "r7", &["g8", "g9"]);
         game.put(ANN, "r1").unwrap();
         game.put(BOB, "r2").unwrap();
+        assert_eq!(game.forgot(), [ANN], "Bob's move is not Ann's");
+        game.time_out(&mut Rng::with_seed(1));
+        assert_eq!((game.turn(), game.forgot()), (Some(ANN), &[ANN][..]));
+        let mut caught = game.clone();
+        caught.make(CAT, Move::Catch { player: ANN }).unwrap();
+        assert_eq!((caught.cards_of(ANN), caught.turn()), (3, Some(ANN)));
+        assert_eq!(caught.forgot(), NOBODY);
+
+        let mut slow = game.clone();
+        slow.time_out(&mut Rng::with_seed(1));
+        game.make(ANN, Move::Draw).unwrap();
+        for mut game in [game, slow] {
+            assert_eq!(game.forgot(), NOBODY);
+            assert_eq!(
+                game.make(CAT, Move::Catch { player: ANN }),
+                Err(Refused::NobodyToCatch)
+            );
+        }
+    }
+
+    #[test]
+    fn several_may_have_forgotten_at_once() {
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2"], &["y3", "g3", "g4"]];
+        let mut game = game(&hands, "r7", &[]);
+        game.put(ANN, "r1").unwrap();
+        game.put(BOB, "r2").unwrap();
+        assert_eq!(game.forgot(), [ANN, BOB]);
+        // Those who forgot may catch each other.
+        game.make(ANN, Move::Catch { player: BOB }).unwrap();
+        assert_eq!((game.forgot(), game.cards_of(BOB)), (&[ANN][..], 3));
+        game.make(ANN, Move::Uno).unwrap();
+        assert_eq!(game.forgot(), NOBODY);
+    }
+
+    #[test]
+    fn uno_may_be_said_late_in_ones_own_turn() {
+        let mut game = game(&[&["r1", "r3"], &["r2", "y2", "y4"]], "r7", &[]);
+        game.put(ANN, "r1").unwrap();
+        game.put(BOB, "r2").unwrap();
+        assert!(game.turn() == Some(ANN) && game.may_call(ANN));
+        game.make(ANN, Move::Uno).unwrap();
+        assert_eq!(game.make(ANN, Move::Uno), Err(Refused::NothingToCall));
         assert_eq!(
-            game.make(CAT, Move::Catch { player: ANN }),
+            game.make(BOB, Move::Catch { player: ANN }),
             Err(Refused::NobodyToCatch)
         );
-        assert_eq!(game.make(ANN, Move::Uno), Err(Refused::NothingToCall));
+    }
+
+    #[test]
+    fn with_more_cards_or_none_there_is_nothing_to_catch() {
+        let hands: [&[&str]; 3] = [&["r1", "r3"], &["r2", "y2", "y4"], &["r+2", "g3", "g4"]];
+        let start = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let mut takes = start.clone();
+        takes.put(ANN, "r1").unwrap();
+        takes.put(BOB, "r2").unwrap();
+        assert_eq!(takes.forgot(), [ANN]);
+        takes.put(CAT, "r+2").unwrap();
+        assert_eq!((takes.cards_of(ANN), takes.turn()), (3, Some(BOB)));
+        assert!(takes.forgot().is_empty() && !takes.may_call(ANN));
+
+        let mut done = start.clone();
+        done.put(ANN, "r1").unwrap();
+        done.put(BOB, "r2").unwrap();
+        done.make(CAT, Move::Draw).unwrap();
+        if done.drawn().is_some() {
+            done.make(CAT, Move::Pass).unwrap();
+        }
+        assert_eq!((done.turn(), done.forgot()), (Some(ANN), &[ANN][..]));
+        done.put(ANN, "r3").unwrap();
+        assert!(done.forgot().is_empty() && !done.is_over());
+
+        let mut gone = start;
+        gone.put(ANN, "r1").unwrap();
+        gone.put(BOB, "r2").unwrap();
+        gone.make(ANN, Move::Leave).unwrap();
+        assert_eq!(gone.forgot(), NOBODY);
+    }
+
+    #[test]
+    fn whoever_an_older_save_names_may_still_be_caught() {
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2", "y4"], &["y3"]];
+        let mut game = game(&hands, "r7", &[]);
+        let older = |game: &Game, exposed: Option<u64>| -> Game {
+            let mut saved = serde_json::to_value(game).unwrap();
+            saved.as_object_mut().unwrap().remove("forgot");
+            saved["exposed"] = exposed.into();
+            serde_json::from_value(saved).unwrap()
+        };
+        assert_eq!(older(&game, None), game);
+        game.put(ANN, "r1").unwrap();
+        let mut read = older(&game, Some(ANN));
+        assert_eq!(read, game);
+        read.put(BOB, "r2").unwrap();
+        read.make(CAT, Move::Catch { player: ANN }).unwrap();
+        assert_eq!(read.cards_of(ANN), 3);
     }
 
     #[test]
@@ -1508,12 +1622,23 @@ mod tests {
             assert_eq!(game.players.iter().find(empty), None);
         }
         assert!(game.playable(game.players[game.turn].id).len() <= 108);
+        let forgot = game.forgot();
+        for (place, id) in forgot.iter().enumerate() {
+            let seat = game.seat(*id).expect("only those who play forget");
+            let player = &game.players[seat];
+            assert_eq!((player.hand.len(), player.called), (1, false));
+            assert!(!forgot[..place].contains(id), "{id} is named twice");
+        }
     }
 
     fn some_move(game: &Game, player: u64, rng: &mut Rng) -> Move {
         let playable = game.playable(player);
+        let forgot = game.forgot();
         match rng.u8(..100) {
             0 => Move::Leave,
+            1..=5 if !forgot.is_empty() => Move::Catch {
+                player: forgot[rng.usize(..forgot.len())],
+            },
             1..=9 => Move::Catch {
                 player: rng.u64(1..=10),
             },
@@ -1533,6 +1658,9 @@ mod tests {
 
     #[test]
     fn random_games_keep_all_cards_and_end() {
+        // How often several had forgotten at once, and one of them was caught
+        // or remembered.
+        let (mut caught, mut remembered) = (0, 0);
         for seed in 0..300 {
             let mut rng = Rng::with_seed(seed);
             let players = 2 + seed % 9;
@@ -1563,6 +1691,13 @@ mod tests {
                         let before = game.clone();
                         if game.act(player, action, &mut rng).is_err() {
                             assert_eq!(game, before, "a refused move changed the game");
+                        } else if before.forgot().len() > 1 {
+                            let one_less = game.forgot().len() + 1 == before.forgot().len();
+                            match action {
+                                Move::Catch { .. } => caught += usize::from(one_less),
+                                Move::Uno => remembered += usize::from(one_less),
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -1579,5 +1714,6 @@ mod tests {
                 "{seed}: {places:?}"
             );
         }
+        assert!(caught > 50 && remembered > 50, "{caught}, {remembered}");
     }
 }

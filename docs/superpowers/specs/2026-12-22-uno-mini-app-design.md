@@ -179,8 +179,11 @@ two Skip, two Reverse and two Draw Two; four Wild and four Wild Draw Four.
   at once. When somebody leaves instead, nobody has to take them any more.
 - **УНО!** Whoever is about to play their second-to-last card, or just has,
   presses "УНО!". If they have not, then 2 seconds after the card everybody
-  else gets a "Спіймати!" button; the first to press it makes them draw two.
-  It is over once the next player has moved.
+  else who plays gets a "Спіймати!" button; the first to press it makes them
+  draw two. It stays while the others move, until whoever forgot says "УНО!"
+  after all, makes their own next move, or has to take cards: when it ended
+  with the next player's move, a quick table never saw it. Several may have
+  forgotten at once; the button names whoever forgot first.
 - The deck runs out: the played cards except the top one are shuffled into a new
   one. Nothing left to draw means drawing nothing.
 - The first without cards wins. Then the game ends and the others are placed by
