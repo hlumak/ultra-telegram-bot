@@ -4,7 +4,7 @@
 
 A fast multitool Telegram bot for group chats, written in Rust. It tags everyone,
 turns TikTok, Instagram and Pinterest links into videos and photos, finds songs
-by name and sends them as audio, converts the money people mention, makes quote stickers out of messages, plays games of chance,
+by name and sends them as audio, converts the money people mention, makes quote stickers out of messages, plays UNO and games of chance,
 and removes reply keyboards other bots leave behind.
 
 This is a rewrite of the original Node.js bot; the old code is in the git history.
@@ -34,6 +34,12 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
     are positions to skip, counted from the top
   - The name is followed by the author's emoji status and by their tag in the group
   - `/qs` saves a sticker to the group's own sticker pack, `/qd` removes it
+- **UNO**: `/uno` gathers a table for 2 to 10 members of the group, and the
+  game opens in Telegram itself, as a Mini App
+  - The official rules, with 7 cards each, a minute for a turn, and "УНО!" that
+    others can catch you without
+  - The message in the group shows who sits at the table and who won
+  - Off unless `UNO_APP` is set
 - **Games of chance**, typed as ordinary messages (Russian spellings work too)
   - `!інфа завтра буде сніг`: how likely it is, in percent
   - `!хто з'їв торт`: picks a member of the chat
@@ -59,6 +65,7 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
 | `/q [n] [skip…]` | Make a quote sticker of the message replied to; `n` adds its neighbors (up to 10), the numbers after it leave messages out |
 | `/qs [emoji]` | Save the quote sticker replied to into the group's sticker pack |
 | `/qd` | Remove the sticker replied to from the group's sticker pack |
+| `/uno` | Gather a table for a game of UNO |
 | `/leave_join_random` | Step out of the games of chance, or back in |
 | `/rmkb` | Remove a reply keyboard left by another bot |
 | `/about` | About the bot |
@@ -116,6 +123,10 @@ updated daily. Nothing is installed system-wide.
 | `LLM_MODEL` | no | The model that speaks for Трохим (default `claude-haiku-5-5`) |
 | `LLM_API_URL` | no | Address of the model's API, if not Anthropic's own |
 | `BOT_API_URL` | no | Address of a self-hosted Bot API server to use instead of Telegram's |
+| `UNO_APP` | for UNO | The short name of the Mini App from @BotFather; see "UNO" |
+| `UNO_SECRET` | for UNO | What the bot and the game's server know each other by, 32 characters or more |
+| `UNO_BOT_ADDR`, `UNO_WEB_ADDR` | no | Where the two listen (default `127.0.0.1:7201` and `127.0.0.1:7200`); only addresses of the machine itself |
+| `UNO_DATA_DIR` | no | Where the game's server keeps the games (default `data/uno`) |
 
 `.env`, `data/` and `libs/` are git-ignored: the token never goes into the repository.
 
@@ -151,6 +162,45 @@ names a date, and up to 80 text messages from that moment on, 300 characters of
 each, are read from Telegram and sent to it, at most twice for one answer.
 Nothing of this is stored. Such an answer costs one more request to the model
 for each reading.
+
+## UNO
+
+The game is a second program, `ultra-uno`, which runs next to the bot. It serves
+the page people play on and keeps the tables; the bot tells it who is who. The
+two talk over the loopback only, and `ultra-uno` has neither the bot's token nor
+its database.
+
+```
+Telegram ── bot ◄── 127.0.0.1:7201 ── ultra-uno ◄── 127.0.0.1:7200 ── HTTPS proxy ◄── the page
+```
+
+`/uno` posts a message with a button. Whoever opens it takes a seat, the one who
+wrote the command starts the game, and people who come later watch. Only members
+of the group get in: the page sends what Telegram signed about the person, and
+the bot checks the signature and the membership. A game survives a restart of
+either program, and everyone sees only their own cards.
+
+**To try it without Telegram**, start a stand-in for the bot and the server with
+the same secret, and open one of the printed links per browser tab:
+
+```sh
+export UNO_SECRET=0123456789abcdef0123456789abcdef
+cargo run -p uno --example dev_bot -- Оля Макс Іра    # in one terminal
+cargo run -p uno                                      # in another
+```
+
+**To have it in Telegram** the page needs an address with HTTPS. Then:
+
+1. In @BotFather, `/newapp`: pick the bot, give a title, a description and a
+   640×360 picture, the address of the page, and a short name such as `uno`.
+2. In the bot's `.env`: that short name as `UNO_APP`, and `UNO_SECRET` from
+   `openssl rand -hex 32`. `ultra-uno` gets the same secret.
+3. Restart the bot. `/uno` appears in its menu.
+
+[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) gives such an address
+for free and hides that of the server; "UNO on a server" below has the commands.
+A domain behind Cloudflare, or any proxy that passes WebSockets and the `Host`
+header on, works too.
 
 ## Who may use the bot
 
@@ -236,22 +286,54 @@ few seconds). Build the binary on another machine rather than on a small
 server: a release build keeps every core busy for minutes. The one CI builds on
 `ubuntu-24.04` needs glibc 2.39 or newer.
 
+### UNO on a server
+
+`ultra-uno` runs under a user of its own, from `/opt/ultra-uno`. Its unit,
+[`deploy/ultra-uno.service`](deploy/ultra-uno.service), caps it at 64 MB, lets it
+write only the games and reach only the machine itself. Once, as root:
+
+```sh
+useradd --system --home-dir /opt/ultra-uno --no-create-home --shell /usr/sbin/nologin ultra-uno
+install -d -m 755 /opt/ultra-uno
+install -d -o ultra-uno -g ultra-uno -m 700 /opt/ultra-uno/data
+# .env: UNO_SECRET, the same as in the bot's
+install -o root -g ultra-uno -m 640 .env /opt/ultra-uno/.env
+cp ultra-uno.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable ultra-uno
+```
+
+The next automatic deploy brings the program and starts it; by hand, put it at
+`/opt/ultra-uno/ultra-uno` and `systemctl start ultra-uno`. Then the address:
+
+```sh
+curl -fsSL https://tailscale.com/install.sh | sh
+tailscale up --hostname=uno --accept-dns=false   # opens a link to sign in
+tailscale funnel --bg 7200                       # prints the address; stays on after a reboot
+```
+
+The name of the machine and of the tailnet become public with the certificate,
+so pick ones that say nothing. `tailscale funnel status` shows the address, and
+`tailscale funnel reset` takes it down.
+
 ### Automatic deploys
 
 `.github/workflows/ci.yaml` checks every push and pull request (format, Clippy,
-tests). On `main` it also builds the release binary, and
-`.github/workflows/deploy.yaml` then sends it to the server, where
-[`deploy/deploy.sh`](deploy/deploy.sh) puts it live: it checks the binary
-against its sha256, keeps the previous one, restarts the service and waits up to
-a minute for the bot to log `running as @…`. If that does not happen, the previous
-binary goes back and the deploy fails. Logs are in `/var/log/ultra-telegram-bot-deploy/`;
-the live commit is in `/opt/ultra-telegram-bot/REVISION`.
+tests). On `main` it also builds the two release binaries, and
+`.github/workflows/deploy.yaml` then sends them to the server, where
+[`deploy/deploy.sh`](deploy/deploy.sh) puts them live: it checks them against
+their sha256, keeps the previous ones and restarts the program that changed. It
+waits up to a minute for the bot to log `running as @…` and for `ultra-uno` to
+answer at `/health`. If either does not happen, the previous binaries go back and
+the deploy fails. `ultra-uno` is left out while its service is not installed. Logs
+are in `/var/log/ultra-telegram-bot-deploy/`; the live commit is in
+`/opt/ultra-telegram-bot/REVISION`.
 
 - A commit message containing `[skip deploy]` is left out; the next push takes it along.
 - To go back to an older build, re-run its Deploy run in the Actions tab
   (CI keeps the binaries for 30 days).
-- Deploys replace only the binary. A change to the unit or to `deploy.sh` is
-  copied to the server by hand.
+- Deploys replace only the binaries. A change to a unit or to `deploy.sh` is
+  copied to the server by hand. A `deploy.sh` from before the game refuses the
+  two binaries and changes nothing, so copy the new one first.
 
 The workflow connects with a key that may run only the script. On the server, in
 `/root/.ssh/authorized_keys`:
@@ -262,7 +344,7 @@ restrict,command="/opt/ultra-telegram-bot/deploy.sh" ssh-ed25519 AAAA… github-
 
 `restrict` turns off the shell, port forwarding and the rest; the forced command
 gets what the client asked to run as `SSH_ORIGINAL_COMMAND`, and accepts only a
-full commit sha and the binary's sha256, with the binary on stdin. The GitHub
+full commit sha and the sha256 of the build, with the build on stdin. The GitHub
 environment `production` holds three secrets: `DEPLOY_HOST` (the server's
 address), `DEPLOY_KNOWN_HOSTS` (its line `<address> ssh-ed25519 …`) and
 `DEPLOY_SSH_KEY` (the private key). The address stays out of this repository.
@@ -270,9 +352,14 @@ To replace the key, swap the public half on the server and the secret.
 
 ## Development
 
+The repository is a Cargo workspace: the bot at the root, the game's server and
+its page in `uno/`, and what the two say to each other in `uno-link/`.
+
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets
+# The deploy script, on a pretend server
+docker run --rm -v "$PWD/deploy:/deploy:ro" debian:trixie-slim bash /deploy/test.sh
 ```
 
 Set `RUST_LOG=info,ultra_potuzhniy_bot=debug` to see each handled message in the log.
@@ -282,6 +369,9 @@ Set `RUST_LOG=info,ultra_potuzhniy_bot=debug` to see each handled message in the
 Quote stickers are drawn with fonts that ship inside the program, see
 [assets/fonts](assets/fonts/README.md): Noto Sans (SIL Open Font License 1.1) and
 Twemoji Mozilla (emoji graphics © Twitter, Inc and other contributors, CC BY 4.0).
+The UNO page uses [Unbounded](uno/page/unbounded-OFL.txt) (SIL Open Font License 1.1);
+its cards are drawn for this project. UNO is a trademark of Mattel, which has
+nothing to do with this bot.
 
 ## License
 

@@ -1,0 +1,65 @@
+# systemd unit for the web server of the UNO game (README, "UNO on a server").
+# Install: copy to /etc/systemd/system/, then
+#   systemctl daemon-reload && systemctl enable ultra-uno
+# The next deploy brings the program and starts it. Deploys replace only the
+# program; a change here is copied over by hand.
+
+[Unit]
+Description=UNO, the game of the Ultra Potuzhniy Telegram bot
+After=network.target
+
+[Service]
+Type=exec
+# A user of its own: it cannot read the bot's settings, token or database
+User=ultra-uno
+Group=ultra-uno
+WorkingDirectory=/opt/ultra-uno
+ExecStart=/opt/ultra-uno/ultra-uno
+Environment=RUST_LOG=info
+# journald stores plain text: no colour codes
+Environment=NO_COLOR=1
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+# Other services on the machine come first, as with the bot
+CPUWeight=20
+IOWeight=20
+Nice=10
+MemoryHigh=48M
+MemoryMax=64M
+TasksMax=32
+
+# The world reaches it only through a proxy on this machine, and it reaches
+# nothing but the bot
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6
+
+# Sandbox: it may write only the games
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/ultra-uno/data
+InaccessiblePaths=-/opt/ultra-telegram-bot
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
