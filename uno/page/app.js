@@ -117,7 +117,6 @@ function screen(name) {
   if ($(name).hidden) $('hint').textContent = '';
   for (const section of document.querySelectorAll('main > section')) section.hidden = section.id !== name;
   if (name === 'notice') $('chat').close();
-  else placeChat();
 }
 
 function notice(kind) {
@@ -418,6 +417,8 @@ const FLOATS_FOR = 6000;
 const VOICES = 8;
 
 let talk = [];
+/** Whether the server has told what was said before this page came. */
+let caughtUp = false;
 let unread = 0;
 /**
  * What was said and not answered yet, the oldest first: what was typed, or null for a quick word.
@@ -447,6 +448,8 @@ function showUnread() {
 }
 
 function hearChat({ all, lines }) {
+  const came = all && !caughtUp;
+  if (all) caughtUp = true;
   // A server that was started anew has forgotten what we remember.
   if (all && lines.length === 0) {
     asked = [];
@@ -454,7 +457,8 @@ function hearChat({ all, lines }) {
   }
   const same = (one, other) => one.id === other.id && one.text === other.text;
   const last = talk.at(-1);
-  const known = all ? (last ? lines.findLastIndex((line) => same(line, last)) : lines.length - 1) : -1;
+  // What was said while the connection was lost is new, also when it is the first of all.
+  const known = came ? lines.length - 1 : all && last ? lines.findLastIndex((line) => same(line, last)) : -1;
   const fresh = lines.slice(known + 1);
   const box = $('lines');
   const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -498,13 +502,17 @@ function float(line) {
 /** Keeps the chat clear of the turn, of the hand and of a phone's keyboard. */
 function placeChat() {
   const chat = $('chat');
-  const button = [...document.querySelectorAll('[data-chat]')].find((one) => one.checkVisibility());
-  if (!chat.open || !button) return;
+  if (!chat.open) return;
+  const button = [...document.querySelectorAll('[data-chat]')].find((one) => !one.closest('section').hidden);
+  if (!button) return;
+  const box = $('lines');
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   const seen = window.visualViewport;
   const end = seen ? seen.offsetTop + seen.height : innerHeight;
   const playing = !$('table').hidden;
   const { left, right } = (playing ? $('middle') : button.parentElement).getBoundingClientRect();
-  const top = button.getBoundingClientRect().bottom + 6;
+  // The lobby may be scrolled, and the button with it.
+  const top = Math.max(0, button.getBoundingClientRect().bottom) + 6;
   const panel = $('panel').getBoundingClientRect();
   // On a phone on its side the hand is beside the table, not under it.
   const under = playing && panel.left < right;
@@ -521,7 +529,7 @@ function placeChat() {
     width: `${playing ? width : Math.min(width, right - left - 24)}px`,
     maxHeight: `${room}px`,
   });
-  $('lines').scrollTop = $('lines').scrollHeight;
+  if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
 function toggleChat() {
@@ -535,6 +543,7 @@ function toggleChat() {
   if (talk.length === 0) $('lines').replaceChildren(make('p', 'none', SILENCE));
   chat.show();
   placeChat();
+  $('lines').scrollTop = $('lines').scrollHeight;
   // On a phone this would bring the keyboard up before anything is read.
   if (matchMedia('(pointer: fine)').matches) $('words').focus();
   showUnread();
@@ -575,9 +584,9 @@ const small = ({ x, y, width, height }) => ({ x: x + width / 2 - 12, y: y + heig
 function animate(played, turned) {
   if (still.matches) return;
   if (turned) {
-    // An eighth of a turn leaves the cloth looking as before, so it may simply end there.
+    // The new cloth comes to rest from an eighth of a turn behind.
     $('cloth').firstElementChild.animate(
-      [{ rotate: '0deg' }, { rotate: view.clockwise ? '45deg' : '-45deg' }], { duration: 400, easing: 'ease-in-out' });
+      [{ rotate: view.clockwise ? '-45deg' : '45deg' }, { rotate: '0deg' }], { duration: 400, easing: 'ease-in-out' });
   }
   const deck = $('deck').getBoundingClientRect();
   for (const event of view.events) {
@@ -626,6 +635,7 @@ function show(next) {
     $('leaving').close();
     if (next.stage === 'waiting') showLobby();
     else showResult();
+    placeChat();
     return;
   }
 
@@ -637,6 +647,7 @@ function show(next) {
   showHand();
   showClock();
   if (news) showNews();
+  placeChat();
   if (news && goesOn) animate(played, before.clockwise !== next.clockwise);
   const done = news && next.events.some((event) => event.what === 'finished' && event.player === next.you);
   if (done || (isOwnTurn() && !wasOwn)) buzz('turn');
@@ -651,6 +662,8 @@ function hear(message) {
       break;
     case 'chat':
       hearChat(message);
+      // An answer that was on its way when the connection was lost does not come any more.
+      if (message.all && $('past').open) askPast();
       break;
     case 'history':
       showPast(message);
@@ -788,7 +801,7 @@ function listen() {
   $('floating').checked = recall('uno-floating') !== 'off';
   $('floating').addEventListener('change', ({ target }) => remember('uno-floating', target.checked ? 'on' : 'off'));
   for (const target of [window, window.visualViewport]) target?.addEventListener('resize', placeChat);
-  window.visualViewport?.addEventListener('scroll', placeChat);
+  for (const target of [window, window.visualViewport]) target?.addEventListener('scroll', placeChat, { passive: true });
   $('rules').addEventListener('change', () => {
     const { stack, to_last: toLast } = $('rules').elements;
     if (!say({ type: 'rules', stack: stack.value, to_last: toLast.value === 'true' })) showRules();

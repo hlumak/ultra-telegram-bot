@@ -518,7 +518,7 @@ main > section {
 }
 
 /* While there is something to call, the news lies on the edge of the cloth and leaves its place to it. */
-@media (max-height: 38rem) and (max-width: 33.99rem) {
+@media (max-height: 44rem) and (max-width: 33.99rem) {
   #table:has(#calls button:not([hidden])) {
     & #middle { grid-area: 3 / 1; }
     & #log { grid-area: 3 / 1; align-self: end; z-index: 1; & p:not(:last-child) { display: none; } }
