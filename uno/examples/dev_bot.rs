@@ -11,7 +11,7 @@
 //! arguments. The real programs know nothing of this one: a page that opens
 //! these links with the real bot behind it is turned away.
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ async fn main() {
 }
 
 fn check(headers: &HeaderMap) -> Result<(), StatusCode> {
-    let given = headers.get(SECRET_HEADER).map(|secret| secret.as_bytes());
+    let given = headers.get(SECRET_HEADER).map(HeaderValue::as_bytes);
     if given == Some(setting("UNO_SECRET", "").as_bytes()) {
         Ok(())
     } else {
