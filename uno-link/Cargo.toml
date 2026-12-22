@@ -1,0 +1,15 @@
+[package]
+name = "uno-link"
+version = "0.1.0"
+edition = "2024"
+description = "What the bot and the UNO web server say to each other"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
+
+[lints]
+workspace = true

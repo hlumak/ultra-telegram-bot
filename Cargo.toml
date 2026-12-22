@@ -1,3 +1,15 @@
+# The bot is the package at the root; next to it are the web server with the
+# UNO game (`uno`) and what the two say to each other (`uno-link`).
+[workspace]
+members = ["uno-link"]
+default-members = [".", "uno-link"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
 [package]
 name = "ultra-potuzhniy-bot"
 version = "0.3.0"
@@ -33,11 +45,8 @@ zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["net"] }
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-pedantic = { level = "warn", priority = -1 }
+[lints]
+workspace = true
 
 [profile.release]
 # The bot spends next to no processor time of its own, so the build is tuned
