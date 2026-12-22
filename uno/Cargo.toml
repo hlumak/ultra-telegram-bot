@@ -1,0 +1,14 @@
+[package]
+name = "uno"
+version = "0.1.0"
+edition = "2024"
+description = "The UNO game of the bot: a Telegram Mini App and its web server"
+publish = false
+
+[dependencies]
+fastrand = "2.5"
+serde = { version = "1.0.230", features = ["derive"] }
+uno-link = { path = "../uno-link" }
+
+[lints]
+workspace = true

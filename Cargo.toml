@@ -1,8 +1,8 @@
 # The bot is the package at the root; next to it are the web server with the
 # UNO game (`uno`) and what the two say to each other (`uno-link`).
 [workspace]
-members = ["uno-link"]
-default-members = [".", "uno-link"]
+members = ["uno", "uno-link"]
+default-members = [".", "uno", "uno-link"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
