@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use uno_link::{Place, Stage as Reported, TableReport, same_secret};
 
 use crate::cards::{Card, Color, Face};
-use crate::rules::{self, Event, FEWEST_PLAYERS, Game, MOST_PLAYERS, Move};
+use crate::rules::{self, Event, FEWEST_PLAYERS, Game, MOST_PLAYERS, Move, Rules};
 
 /// How long a player may think.
 pub const TURN: Duration = Duration::from_secs(60);
@@ -33,6 +33,9 @@ pub struct Table {
     /// Who starts the game: whoever asked for the table, or for another round.
     host: Option<u64>,
     round: u32,
+    /// What the next game is played by.
+    #[serde(default)]
+    rules: Rules,
     /// Everybody who came in, players and watchers.
     people: BTreeMap<u64, Person>,
     stage: Stage,
@@ -96,9 +99,11 @@ pub struct Placed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
+    /// Choose the rules of the next game.
+    Rules(Rules),
     /// Start the game.
     Start,
-    /// Take a seat; after a game, open the next round.
+    /// Take a seat, in the middle of a game as well; after it, open the next round.
     Sit,
     /// Give up the seat, or leave the game for good.
     Leave,
@@ -160,7 +165,8 @@ enum Seen {
         seats: Vec<Seat>,
         seated: bool,
         full: bool,
-        /// Who starts the game, once somebody sits here.
+        rules: Rules,
+        /// Who chooses the rules and starts the game, once somebody sits here.
         starter: Option<u64>,
         may_start: bool,
         /// How the game before ended, if there was one.
@@ -180,17 +186,26 @@ struct Seat {
 }
 
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the page reads each by its name"
+)]
 struct Play {
     step: u64,
+    rules: Rules,
     players: Vec<Opponent>,
     turn: u64,
     clockwise: bool,
     top: Shown,
     color: Color,
     deck: usize,
+    /// The cards whoever's turn it is takes, unless they answer.
+    owed: usize,
     left_ms: u64,
     /// Whether the person plays; others only watch.
     playing: bool,
+    /// Whether they may sit down in the middle of the game.
+    may_join: bool,
     hand: Vec<Held>,
     /// The card just drawn, when the person decides whether to play it.
     drawn: Option<Card>,
@@ -207,6 +222,8 @@ struct Opponent {
     cards: usize,
     here: bool,
     out: bool,
+    /// For those who are done: which they were.
+    place: Option<u32>,
     called: bool,
 }
 
@@ -248,6 +265,7 @@ impl Table {
             code,
             host,
             round,
+            rules: Rules::default(),
             people: BTreeMap::new(),
             stage: Stage::Waiting { seats: Vec::new() },
             closed: false,
@@ -349,6 +367,7 @@ impl Table {
     /// Says why it is refused.
     pub fn act(&mut self, id: u64, action: Action, now: Instant) -> Result<(), Refused> {
         match action {
+            Action::Rules(rules) => self.choose(id, rules),
             Action::Start => self.start(id, now),
             Action::Sit => self.sit(id, now),
             Action::Leave => self.leave(id, now),
@@ -428,6 +447,7 @@ impl Table {
                         .collect(),
                     seated,
                     full: seats.len() >= MOST_PLAYERS,
+                    rules: self.rules,
                     starter,
                     may_start: starter == Some(id) && seats.len() >= FEWEST_PLAYERS,
                     last: self.places.clone(),
@@ -498,9 +518,15 @@ impl Table {
     }
 
     fn sit(&mut self, id: u64, now: Instant) -> Result<(), Refused> {
-        match self.stage {
+        match &mut self.stage {
             Stage::Waiting { .. } => self.take_seat(id).then_some(()).ok_or(Refused::Full),
-            Stage::Playing { .. } => Err(Refused::GameIsOn),
+            Stage::Playing { game } if game.is_playing(id) => Err(Refused::GameIsOn),
+            Stage::Playing { game } => {
+                let events = game.join(id, &mut self.rng).map_err(Refused::Rules)?;
+                // Whoever's turn it is goes on thinking.
+                self.after_move(events, false, now);
+                Ok(())
+            }
             Stage::Finished => {
                 self.stage = Stage::Waiting { seats: vec![id] };
                 self.host = Some(id);
@@ -512,17 +538,29 @@ impl Table {
         }
     }
 
-    fn start(&mut self, id: u64, now: Instant) -> Result<(), Refused> {
+    /// The seats, for whoever may start the game.
+    fn seats_for(&self, id: u64) -> Result<&[u64], Refused> {
         let Stage::Waiting { seats } = &self.stage else {
             return Err(Refused::GameIsOn);
         };
         if self.starter(seats) != Some(id) {
             return Err(Refused::NotYourStart);
         }
+        Ok(seats)
+    }
+
+    fn choose(&mut self, id: u64, rules: Rules) -> Result<(), Refused> {
+        self.seats_for(id)?;
+        self.rules = rules;
+        Ok(())
+    }
+
+    fn start(&mut self, id: u64, now: Instant) -> Result<(), Refused> {
+        let seats = self.seats_for(id)?.to_vec();
         if seats.len() < FEWEST_PLAYERS {
             return Err(Refused::TooFew);
         }
-        let game = Game::deal(seats.clone(), &mut self.rng);
+        let game = Game::deal(seats, self.rules, &mut self.rng);
         self.stage = Stage::Playing { game };
         self.away.clear();
         self.after_move(Vec::new(), true, now);
@@ -589,7 +627,7 @@ impl Table {
             self.catch_at = None;
             self.catchable = false;
         }
-        if game.winner().is_some() {
+        if game.is_over() {
             self.places = (game.places().into_iter())
                 .map(|(place, id, cards)| Placed {
                     place,
@@ -612,6 +650,7 @@ impl Table {
         let left = (self.ends_at).map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
         Play {
             step: self.step,
+            rules: game.rules(),
             players: (game.players().iter())
                 .map(|player| Opponent {
                     id: player.id,
@@ -619,6 +658,7 @@ impl Table {
                     cards: player.hand.len(),
                     here: self.here.contains_key(&player.id),
                     out: player.is_out(),
+                    place: player.place(),
                     called: player.called,
                 })
                 .collect(),
@@ -627,8 +667,10 @@ impl Table {
             top: Shown::from(game.top()),
             color: game.color(),
             deck: game.cards_in_deck(),
+            owed: game.owed(),
             left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
             playing,
+            may_join: game.may_join(id),
             hand: (own.iter().flat_map(|player| &player.hand))
                 .map(|card| Held {
                     card: Shown::from(*card),
@@ -670,7 +712,7 @@ mod tests {
 
     use super::{Action, Refused, Stage, Table};
     use crate::rules::staged::{game, is};
-    use crate::rules::{self, Game};
+    use crate::rules::{self, Game, Rules, Stack};
 
     const ANN: u64 = 1;
     const BOB: u64 = 2;
@@ -783,6 +825,116 @@ mod tests {
         table.act(ANN, Action::Start, now).unwrap();
         assert_eq!(table.seen(BOB, now)["stage"], "playing");
         assert_eq!(table.act(ANN, Action::Start, now), Err(Refused::GameIsOn));
+    }
+
+    #[test]
+    fn whoever_starts_the_game_chooses_the_rules() {
+        let now = Instant::now();
+        let mut table = table(2, now);
+        let rules = |table: &Table| table.seen(BOB, now)["rules"].clone();
+        assert_eq!(rules(&table), json!({"stack": "twos", "to_last": true}));
+
+        let asked = json!({"type": "rules", "stack": "any", "to_last": false});
+        let choose: Action = serde_json::from_value(asked).unwrap();
+        assert_eq!(table.act(BOB, choose, now), Err(Refused::NotYourStart));
+        table.act(ANN, choose, now).unwrap();
+        assert_eq!(rules(&table), json!({"stack": "any", "to_last": false}));
+        let chosen = Rules {
+            stack: Stack::Any,
+            to_last: false,
+        };
+        table.act(ANN, Action::Start, now).unwrap();
+        assert_eq!(table.game().rules(), chosen);
+        assert_eq!(rules(&table), json!({"stack": "any", "to_last": false}));
+        assert_eq!(table.act(ANN, choose, now), Err(Refused::GameIsOn));
+
+        // The next round begins with the same rules.
+        table.act(BOB, Action::Leave, now).unwrap();
+        table.act(BOB, Action::Sit, now).unwrap();
+        assert_eq!(rules(&table), json!({"stack": "any", "to_last": false}));
+    }
+
+    #[test]
+    fn a_table_saved_before_there_was_a_choice_gets_the_usual_rules() {
+        let now = Instant::now();
+        let mut saved = serde_json::to_value(table(2, now)).unwrap();
+        saved.as_object_mut().unwrap().remove("rules");
+        let read: Table = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.seen(ANN, now)["rules"]["stack"], "twos");
+    }
+
+    #[test]
+    fn whoever_is_late_may_sit_down_in_the_middle_of_a_game() {
+        let now = Instant::now();
+        let hands: [&[&str]; 2] = [&["r1", "b1", "b2"], &["y1", "y2"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        table.enter(CAT, "Cat".to_owned(), now);
+        table.connected(CAT);
+        let seen = table.seen(CAT, now);
+        assert_eq!(
+            (&seen["playing"], &seen["may_join"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(table.seen(ANN, now)["may_join"], false);
+        let card = table.card(ANN, "r1");
+
+        table.act(CAT, Action::Sit, now + secs(20)).unwrap();
+        let seen = table.seen(CAT, now + secs(20));
+        assert_eq!(
+            (&seen["playing"], &seen["may_join"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(seen["hand"].as_array().unwrap().len(), 7);
+        assert_eq!(seen["events"][0], json!({"what": "joined", "player": CAT}));
+        assert_eq!(seen["left_ms"], 40_000, "Ann gets no time out of it");
+        table.act(ANN, card, now + secs(20)).unwrap();
+        assert_eq!(table.game().turn(), Some(BOB));
+        let Reported::Playing { players } = table.report().stage else {
+            panic!("the game is on");
+        };
+        assert!(players.contains(&"Cat".to_owned()));
+
+        table.act(CAT, Action::Leave, now).unwrap();
+        assert_eq!(
+            table.act(CAT, Action::Sit, now),
+            Err(Refused::Rules(rules::Refused::CannotJoin))
+        );
+        assert_eq!(table.act(BOB, Action::Sit, now), Err(Refused::GameIsOn));
+    }
+
+    #[test]
+    fn everybody_sees_what_is_owed_and_who_is_done() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r+2"], &["y+2", "y1"], &["y3", "y4"]];
+        let staged = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let mut table = playing(staged, now);
+        assert_eq!(table.seen(ANN, now)["owed"], 0);
+        table.act(ANN, table.card(ANN, "r+2"), now).unwrap();
+        for id in [ANN, BOB, CAT] {
+            let seen = table.seen(id, now);
+            assert_eq!(
+                (&seen["stage"], &seen["owed"]),
+                (&json!("playing"), &json!(2))
+            );
+            assert_eq!(seen["players"][0]["place"], 1);
+            assert_eq!(seen["players"][1]["place"], Value::Null);
+        }
+        assert_eq!(table.seen(ANN, now)["playing"], false);
+        assert_eq!(table.seen(BOB, now)["hand"][0]["playable"], true);
+        assert_eq!(table.seen(BOB, now)["hand"][1]["playable"], false);
+
+        table
+            .act(BOB, Action::Draw { step: table.step }, now)
+            .unwrap();
+        assert_eq!(table.game().turn(), Some(CAT));
+        table.act(CAT, Action::Leave, now).unwrap();
+        let places = |table: &Table| -> Vec<Option<u32>> {
+            let Reported::Finished { places } = table.report().stage else {
+                panic!("the game is over");
+            };
+            places.iter().map(|one| one.cards).collect()
+        };
+        assert_eq!(places(&table), [Some(0), Some(4), None]);
     }
 
     #[test]

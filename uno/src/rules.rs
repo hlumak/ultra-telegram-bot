@@ -14,6 +14,48 @@ const MISSES: u8 = 2;
 /// What being caught without "УНО!" costs.
 const CAUGHT: usize = 2;
 
+/// What a group may choose before a game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    pub stack: Stack,
+    /// Whether the others play on after somebody has got rid of their cards.
+    pub to_last: bool,
+}
+
+/// Which cards that make the next player draw may be answered with another
+/// one, so that the player after them draws for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stack {
+    Never,
+    /// A Draw Two with a Draw Two.
+    Twos,
+    /// Also a Draw Two or a Wild Draw Four with a Wild Draw Four.
+    Any,
+}
+
+impl Rules {
+    /// The official ones.
+    pub const CLASSIC: Self = Self {
+        stack: Stack::Never,
+        to_last: false,
+    };
+
+    /// Those of a game saved before there was a choice.
+    fn classic() -> Self {
+        Self::CLASSIC
+    }
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            stack: Stack::Twos,
+            to_last: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Player {
     pub id: u64,
@@ -24,12 +66,25 @@ pub struct Player {
     missed: u8,
     /// For those who left the game: how many had left before them.
     out: Option<u32>,
+    /// The place of those who got rid of their cards.
+    #[serde(default)]
+    place: Option<u32>,
 }
 
 impl Player {
     #[must_use]
     pub fn is_out(&self) -> bool {
         self.out.is_some()
+    }
+
+    #[must_use]
+    pub fn place(&self) -> Option<u32> {
+        self.place
+    }
+
+    /// Whether they still have turns to take.
+    fn plays(&self) -> bool {
+        self.out.is_none() && self.place.is_none()
     }
 }
 
@@ -50,7 +105,14 @@ pub struct Game {
     drawn: Option<Card>,
     /// Who has one card left and did not say so.
     exposed: Option<u64>,
-    winner: Option<u64>,
+    #[serde(default)]
+    over: bool,
+    #[serde(default = "Rules::classic")]
+    rules: Rules,
+    /// How many cards whoever's turn it is has to take, unless they answer
+    /// with a card that passes them on.
+    #[serde(default)]
+    owed: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +156,8 @@ pub enum Refused {
     NothingToCall,
     /// Nobody to catch: they said it in time, or somebody was faster.
     NobodyToCatch,
+    /// It is too late to join, or there is no room.
+    CannotJoin,
 }
 
 /// What a move led to, in the order it happened.
@@ -128,7 +192,13 @@ pub enum Event {
     Out {
         player: u64,
     },
-    Won {
+    /// Got rid of the last card.
+    Finished {
+        player: u64,
+        place: u32,
+    },
+    /// Sat down in the middle of the game.
+    Joined {
         player: u64,
     },
 }
@@ -140,7 +210,7 @@ impl Game {
     /// # Panics
     /// When there are fewer than two players or more than ten.
     #[must_use]
-    pub fn deal(players: Vec<u64>, rng: &mut Rng) -> Self {
+    pub fn deal(players: Vec<u64>, rules: Rules, rng: &mut Rng) -> Self {
         assert!(
             (FEWEST_PLAYERS..=MOST_PLAYERS).contains(&players.len()),
             "a game is for 2 to 10 players"
@@ -155,6 +225,7 @@ impl Game {
                 called: false,
                 missed: 0,
                 out: None,
+                place: None,
             })
             .collect();
         rng.shuffle(&mut players);
@@ -172,8 +243,54 @@ impl Game {
             clockwise: true,
             drawn: None,
             exposed: None,
-            winner: None,
+            over: false,
+            rules,
+            owed: 0,
         }
+    }
+
+    /// Whether `player` may sit down in the middle of the game.
+    #[must_use]
+    pub fn may_join(&self, player: u64) -> bool {
+        // All the played cards but the top one can be dealt again.
+        let to_deal = self.deck.len() + self.pile.len() - 1;
+        !self.over
+            && !self.has(player)
+            && self.players.len() < MOST_PLAYERS
+            && self.players.iter().all(|one| one.place.is_none())
+            && to_deal >= HAND
+    }
+
+    /// Whether `player` has or had a seat in this game.
+    fn has(&self, player: u64) -> bool {
+        self.players.iter().any(|one| one.id == player)
+    }
+
+    /// Seats one more player, who gets their turn after everybody else.
+    ///
+    /// # Errors
+    /// When they may not join.
+    pub fn join(&mut self, player: u64, rng: &mut Rng) -> Result<Vec<Event>, Refused> {
+        if !self.may_join(player) {
+            return Err(Refused::CannotJoin);
+        }
+        // Behind whoever's turn it is, as the game goes round.
+        let seat = self.turn + usize::from(!self.clockwise);
+        self.turn += usize::from(self.clockwise);
+        self.players.insert(
+            seat,
+            Player {
+                id: player,
+                hand: Vec::new(),
+                called: false,
+                missed: 0,
+                out: None,
+                place: None,
+            },
+        );
+        let mut events = vec![Event::Joined { player }];
+        self.give(seat, HAND, &mut events, rng);
+        Ok(events)
     }
 
     /// Makes the move of `player`. A move that is refused changes nothing.
@@ -181,7 +298,7 @@ impl Game {
     /// # Errors
     /// Says why the move is refused.
     pub fn act(&mut self, player: u64, action: Move, rng: &mut Rng) -> Result<Vec<Event>, Refused> {
-        if self.winner.is_some() {
+        if self.over {
             return Err(Refused::NotPlaying);
         }
         let seat = self.seat(player).ok_or(Refused::NotPlaying)?;
@@ -196,10 +313,11 @@ impl Game {
         }
     }
 
-    /// The time of the current turn ran out: the player draws a card and the
-    /// turn passes, or they are out of the game when it is not the first time.
+    /// The time of the current turn ran out: the player draws a card, or those
+    /// they owe, and the turn passes. When it is not the first time they are
+    /// out of the game.
     pub fn time_out(&mut self, rng: &mut Rng) -> Vec<Event> {
-        if self.winner.is_some() {
+        if self.over {
             return Vec::new();
         }
         let seat = self.turn;
@@ -211,7 +329,9 @@ impl Game {
             events.extend(self.leave(seat));
             return events;
         }
-        if self.drawn.is_none() {
+        if self.owed > 0 {
+            self.pay(seat, &mut events, rng);
+        } else if self.drawn.is_none() {
             self.give(seat, 1, &mut events, rng);
         }
         self.end_turn(self.after(seat));
@@ -221,6 +341,9 @@ impl Game {
     /// Whether `card` goes on the pile now, from the hand of `player`.
     #[must_use]
     pub fn fits(&self, player: u64, card: Card) -> bool {
+        if self.owed > 0 {
+            return self.answers(card);
+        }
         match card.face() {
             Face::Wild => true,
             Face::WildDrawFour => (self.seat(player)).is_some_and(|seat| {
@@ -252,7 +375,7 @@ impl Game {
                 return true;
             }
         }
-        self.winner.is_none() && self.exposed == Some(player)
+        !self.over && self.exposed == Some(player)
     }
 
     /// The players from first to last: the place, who took it and the cards
@@ -261,21 +384,21 @@ impl Game {
     pub fn places(&self) -> Vec<(u32, u64, Option<u32>)> {
         let left = |player: &Player| u32::try_from(player.hand.len()).unwrap_or(u32::MAX);
         let mut order: Vec<&Player> = self.players.iter().collect();
-        order.sort_by_key(|player| match player.out {
+        order.sort_by_key(|player| match (player.place, player.out) {
+            (Some(place), _) => (0, place),
+            (None, None) => (1, left(player)),
             // Who left first is the last.
-            Some(before) => (2, u32::MAX - before),
-            None if self.winner == Some(player.id) => (0, 0),
-            None => (1, left(player)),
+            (None, Some(before)) => (2, u32::MAX - before),
         });
 
         let mut places: Vec<(u32, u64, Option<u32>)> = Vec::with_capacity(order.len());
         for (place, player) in (1..).zip(order) {
             let cards = (!player.is_out()).then(|| left(player));
-            let shared = places.last().filter(|(_, before, theirs)| {
-                cards.is_some() && *theirs == cards && self.winner != Some(*before)
-            });
-            let place = shared.map_or(place, |(place, _, _)| *place);
-            places.push((place, player.id, cards));
+            // Equal numbers of cards left share a place.
+            let shared = (places.last())
+                .filter(|(_, _, theirs)| player.plays() && *theirs == cards)
+                .map(|(place, _, _)| *place);
+            places.push((shared.unwrap_or(place), player.id, cards));
         }
         places
     }
@@ -287,13 +410,13 @@ impl Game {
 
     #[must_use]
     pub fn is_playing(&self, player: u64) -> bool {
-        self.winner.is_none() && self.seat(player).is_some()
+        !self.over && self.seat(player).is_some()
     }
 
     /// Whose turn it is; `None` once the game is over.
     #[must_use]
     pub fn turn(&self) -> Option<u64> {
-        (self.winner.is_none()).then(|| self.players[self.turn].id)
+        (!self.over).then(|| self.players[self.turn].id)
     }
 
     /// # Panics
@@ -329,8 +452,19 @@ impl Game {
     }
 
     #[must_use]
-    pub fn winner(&self) -> Option<u64> {
-        self.winner
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// The cards whoever's turn it is takes, unless they answer.
+    #[must_use]
+    pub fn owed(&self) -> usize {
+        self.owed
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> Rules {
+        self.rules
     }
 
     fn play(
@@ -365,38 +499,38 @@ impl Game {
             color,
         }];
 
-        let next = self.after(seat);
-        let (cards, skips) = match card.face() {
-            Face::Number(_) | Face::Wild => (0, false),
-            Face::Skip => (0, true),
-            Face::DrawTwo => (2, true),
-            Face::WildDrawFour => (4, true),
-            // Between two players, turning around means the same one again.
-            Face::Reverse if self.playing() == 2 => (0, true),
-            Face::Reverse => {
+        // Between two players, turning around means the same one again.
+        let turns_back = card.face() == Face::Reverse && self.playing() == 2;
+        match card.face() {
+            Face::DrawTwo => self.owed += 2,
+            Face::WildDrawFour => self.owed += 4,
+            Face::Reverse if !turns_back => {
                 self.clockwise = !self.clockwise;
                 events.push(Event::Reversed);
-                (0, false)
             }
-        };
-        if cards > 0 {
-            self.give(next, cards, &mut events, rng);
+            _ => {}
         }
         if left == 0 {
-            self.winner = Some(player);
-            events.push(Event::Won { player });
-            return Ok(events);
-        }
-        if left == 1 && !self.players[seat].called {
+            self.finish(seat, &mut events);
+        } else if left == 1 && !self.players[seat].called {
             self.exposed = Some(player);
         }
-        if skips {
+
+        let next = self.after(seat);
+        let answers = |card: &Card| self.answers(*card);
+        let takes = self.owed > 0 && (self.over || !self.players[next].hand.iter().any(answers));
+        if takes {
+            self.pay(next, &mut events, rng);
+        }
+        if self.over {
+            return Ok(events);
+        }
+        if takes || turns_back || card.face() == Face::Skip {
             let player = self.players[next].id;
             events.push(Event::Skipped { player });
             self.end_turn(self.after(next));
         } else {
-            // Not `next`: a Reverse has just changed who that is.
-            self.end_turn(self.after(seat));
+            self.end_turn(next);
         }
         Ok(events)
     }
@@ -409,6 +543,13 @@ impl Game {
         self.exposed = None;
         self.players[seat].missed = 0;
         let mut events = Vec::new();
+        if self.owed > 0 {
+            self.pay(seat, &mut events, rng);
+            let player = self.players[seat].id;
+            events.push(Event::Skipped { player });
+            self.end_turn(self.after(seat));
+            return Ok(events);
+        }
         self.drawn = (self.give(seat, 1, &mut events, rng))
             .filter(|card| self.fits(self.players[seat].id, *card));
         if self.drawn.is_none() {
@@ -455,35 +596,64 @@ impl Game {
         let player = &mut self.players[seat];
         player.out = u32::try_from(gone).ok();
         let hand = std::mem::take(&mut player.hand);
-        let mut events = vec![Event::Out { player: player.id }];
+        let events = vec![Event::Out { player: player.id }];
         self.deck.splice(0..0, hand);
         if self.exposed == Some(self.players[seat].id) {
             self.exposed = None;
         }
 
-        if self.playing() == 1 {
-            let player = self.players[next].id;
-            self.winner = Some(player);
-            self.turn = next;
-            self.drawn = None;
-            events.push(Event::Won { player });
-        } else if seat == self.turn {
+        let had_the_turn = seat == self.turn;
+        if had_the_turn {
+            self.owed = 0;
+        }
+        self.over = self.playing() == 1;
+        if had_the_turn || self.over {
             self.end_turn(next);
         }
         events
     }
 
-    /// How many are still in the game.
-    fn playing(&self) -> usize {
-        self.players.iter().filter(|one| !one.is_out()).count()
+    /// Gives the next place to a player without cards.
+    fn finish(&mut self, seat: usize, events: &mut Vec<Event>) {
+        let done = self.players.iter().filter_map(|one| one.place).max();
+        let place = done.unwrap_or(0) + 1;
+        let player = &mut self.players[seat];
+        player.place = Some(place);
+        events.push(Event::Finished {
+            player: player.id,
+            place,
+        });
+        self.over = !self.rules.to_last || self.playing() == 1;
     }
 
-    /// Who comes after `seat`, past those who left.
+    /// Whether `card` passes on what is owed for the card on top.
+    fn answers(&self, card: Card) -> bool {
+        match (self.top().face(), card.face()) {
+            (Face::DrawTwo, Face::DrawTwo) => self.rules.stack != Stack::Never,
+            (Face::DrawTwo | Face::WildDrawFour, Face::WildDrawFour) => {
+                self.rules.stack == Stack::Any
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives a player all the cards that are owed.
+    fn pay(&mut self, seat: usize, events: &mut Vec<Event>, rng: &mut Rng) {
+        let count = std::mem::take(&mut self.owed);
+        self.give(seat, count, events, rng);
+    }
+
+    /// How many are still in the game.
+    fn playing(&self) -> usize {
+        self.players.iter().filter(|one| one.plays()).count()
+    }
+
+    /// Who comes after `seat`, past those who do not play any more.
     fn after(&self, seat: usize) -> usize {
         let count = self.players.len();
         let step = if self.clockwise { 1 } else { count - 1 };
         let mut next = (seat + step) % count;
-        while self.players[next].is_out() && next != seat {
+        while !self.players[next].plays() && next != seat {
             next = (next + step) % count;
         }
         next
@@ -528,14 +698,14 @@ impl Game {
 
     /// The place at the table of a player who is still in the game.
     fn seat(&self, player: u64) -> Option<usize> {
-        (self.players.iter()).position(|one| one.id == player && !one.is_out())
+        (self.players.iter()).position(|one| one.id == player && one.plays())
     }
 }
 
 /// Games laid out by hand, for the tests.
 #[cfg(test)]
 pub(crate) mod staged {
-    use super::{Game, Player};
+    use super::{Game, Player, Rules, Stack};
     use crate::cards::{Card, Color, Face, new_deck};
 
     /// A card by its short name: a letter for the colour and a number, `s`,
@@ -563,6 +733,14 @@ pub(crate) mod staged {
         }
     }
 
+    impl Game {
+        #[must_use]
+        pub fn with(mut self, stack: Stack, to_last: bool) -> Self {
+            self.rules = Rules { stack, to_last };
+            self
+        }
+    }
+
     fn take(deck: &mut Vec<Card>, name: &str) -> Card {
         let place = deck.iter().position(|card| is(*card, name)).unwrap();
         deck.remove(place)
@@ -581,6 +759,7 @@ pub(crate) mod staged {
                 called: false,
                 missed: 0,
                 out: None,
+                place: None,
             })
             .collect();
         let next: Vec<Card> = next.iter().map(|name| take(&mut deck, name)).collect();
@@ -594,7 +773,9 @@ pub(crate) mod staged {
             clockwise: true,
             drawn: None,
             exposed: None,
-            winner: None,
+            over: false,
+            rules: Rules::CLASSIC,
+            owed: 0,
         }
     }
 }
@@ -606,7 +787,7 @@ mod tests {
     use fastrand::Rng;
 
     use super::staged::{game, is};
-    use super::{Event, Game, Move, Refused};
+    use super::{Event, Game, Move, Refused, Rules, Stack};
     use crate::cards::{COLORS, Card, Color, Face, new_deck};
 
     /// The players of `game`, in the order of their turns.
@@ -658,7 +839,7 @@ mod tests {
     #[test]
     fn everyone_gets_seven_cards_and_the_first_card_up_is_a_number() {
         for seed in 0..200 {
-            let game = Game::deal(friends(10), &mut Rng::with_seed(seed));
+            let game = Game::deal(friends(10), Rules::default(), &mut Rng::with_seed(seed));
             assert!(game.players().iter().all(|player| player.hand.len() == 7));
             assert!(matches!(game.top().face(), Face::Number(_)));
             assert_eq!(Some(game.color()), game.top().color());
@@ -670,7 +851,7 @@ mod tests {
     #[test]
     fn who_starts_is_up_to_chance() {
         let first: HashSet<_> = (0..50)
-            .map(|seed| Game::deal(friends(3), &mut Rng::with_seed(seed)).turn())
+            .map(|seed| Game::deal(friends(3), Rules::default(), &mut Rng::with_seed(seed)).turn())
             .collect();
         assert_eq!(first.len(), 3);
     }
@@ -865,14 +1046,17 @@ mod tests {
         assert_eq!(
             events[1..],
             [
+                Event::Finished {
+                    player: ANN,
+                    place: 1
+                },
                 Event::Drew {
                     player: BOB,
                     count: 2
                 },
-                Event::Won { player: ANN }
             ]
         );
-        assert_eq!((game.winner(), game.turn()), (Some(ANN), None));
+        assert_eq!((game.is_over(), game.turn()), (true, None));
         assert_eq!(
             game.places(),
             [
@@ -1067,12 +1251,246 @@ mod tests {
         assert_eq!(game.turn(), Some(BOB));
         assert_eq!(
             game.make(CAT, Move::Leave).unwrap(),
-            [Event::Out { player: CAT }, Event::Won { player: BOB }]
+            [Event::Out { player: CAT }]
         );
+        assert!(game.is_over());
         assert_eq!(
             game.places(),
             [(1, BOB, Some(2)), (2, CAT, None), (3, ANN, None)]
         );
+    }
+
+    fn drew(player: u64, count: usize) -> Event {
+        Event::Drew { player, count }
+    }
+
+    fn finished(player: u64, place: u32) -> Event {
+        Event::Finished { player, place }
+    }
+
+    #[test]
+    fn a_draw_two_may_be_answered_with_another() {
+        let hands: [&[&str]; 3] = [&["r+2", "b1", "b2"], &["y+2", "y1", "r1"], &["y2", "y3"]];
+        let mut game = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let events = game.put(ANN, "r+2").unwrap();
+        assert_eq!(events.len(), 1, "Bob may answer, so nobody draws yet");
+        assert_eq!((game.turn(), game.owed()), (Some(BOB), 2));
+        assert_eq!(game.playable(BOB), [game.card(BOB, "y+2")]);
+        assert_eq!(game.put(BOB, "r1"), Err(Refused::DoesNotFit));
+
+        // Cat has nothing to answer with and takes the cards at once.
+        let events = game.put(BOB, "y+2").unwrap();
+        assert_eq!(events[1..], [drew(CAT, 4), Event::Skipped { player: CAT }]);
+        assert_eq!((game.turn(), game.owed()), (Some(ANN), 0));
+        assert_eq!((game.cards_of(BOB), game.cards_of(CAT)), (2, 6));
+        // The debt is paid: any yellow card goes, and any Draw Two.
+        assert!(game.fits(ANN, game.card(BOB, "y1")));
+    }
+
+    #[test]
+    fn whoever_does_not_answer_takes_all_the_cards() {
+        let hands: [&[&str]; 3] = [&["r+2", "b1", "b2"], &["y+2", "y1"], &["y2", "y3"]];
+        let mut game = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        game.put(ANN, "r+2").unwrap();
+        assert_eq!(
+            game.make(BOB, Move::Draw).unwrap(),
+            [drew(BOB, 2), Event::Skipped { player: BOB }]
+        );
+        assert_eq!((game.turn(), game.owed()), (Some(CAT), 0));
+        assert_eq!((game.cards_of(BOB), game.drawn()), (4, None));
+    }
+
+    #[test]
+    fn a_turn_that_ran_out_takes_the_cards_and_leaving_drops_them() {
+        let hands: [&[&str]; 3] = [&["r+2", "b1", "b2"], &["y+2", "y1"], &["y2", "y3"]];
+        let start = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let mut slow = start.clone();
+        slow.put(ANN, "r+2").unwrap();
+        assert_eq!(
+            slow.time_out(&mut Rng::with_seed(1)),
+            [Event::TimedOut { player: BOB }, drew(BOB, 2)]
+        );
+        assert_eq!((slow.turn(), slow.owed()), (Some(CAT), 0));
+
+        let mut gone = start;
+        gone.put(ANN, "r+2").unwrap();
+        gone.make(BOB, Move::Leave).unwrap();
+        assert_eq!((gone.turn(), gone.owed()), (Some(CAT), 0));
+        assert_eq!(gone.cards_of(CAT), 2);
+    }
+
+    #[test]
+    fn a_draw_four_answers_only_where_that_was_chosen() {
+        let hands: [&[&str]; 3] = [
+            &["r+2", "b1", "b2"],
+            &["w4", "r1", "r2"],
+            &["w4", "g+2", "g1"],
+        ];
+        let start = game(&hands, "r7", &[]);
+        for stack in [Stack::Never, Stack::Twos] {
+            let mut game = start.clone().with(stack, true);
+            game.put(ANN, "r+2").unwrap();
+            assert_eq!((game.turn(), game.cards_of(BOB)), (Some(CAT), 5));
+        }
+
+        let mut game = start.with(Stack::Any, true);
+        game.put(ANN, "r+2").unwrap();
+        // As an answer it goes even with a card of the colour in hand.
+        game.put_as(BOB, "w4", Some(Color::Green)).unwrap();
+        assert_eq!((game.turn(), game.owed()), (Some(CAT), 6));
+        assert_eq!(
+            game.put(CAT, "g+2"),
+            Err(Refused::DoesNotFit),
+            "a Draw Four is answered only with a Draw Four"
+        );
+        let events = game.put_as(CAT, "w4", Some(Color::Blue)).unwrap();
+        assert_eq!(events[1], drew(ANN, 10));
+        assert_eq!(game.turn(), Some(BOB));
+    }
+
+    #[test]
+    fn by_the_classic_rules_nobody_answers() {
+        let hands: [&[&str]; 3] = [&["r+2", "b1", "b2"], &["y+2", "y1"], &["y2", "y3"]];
+        let mut game = game(&hands, "r7", &[]);
+        game.put(ANN, "r+2").unwrap();
+        assert_eq!((game.turn(), game.cards_of(BOB)), (Some(CAT), 4));
+    }
+
+    #[test]
+    fn the_others_play_on_to_the_last_one() {
+        let hands: [&[&str]; 4] = [&["r1"], &["r2", "y1"], &["r3"], &["b1", "b2"]];
+        let mut game = game(&hands, "r7", &["g1", "g2", "g3"]).with(Stack::Twos, true);
+        let events = game.put(ANN, "r1").unwrap();
+        assert_eq!(events[1..], [finished(ANN, 1)]);
+        assert!(!game.is_over() && !game.is_playing(ANN));
+        assert_eq!(game.make(ANN, Move::Leave), Err(Refused::NotPlaying));
+        game.put(BOB, "r2").unwrap();
+        assert_eq!(
+            game.make(ANN, Move::Catch { player: BOB }),
+            Err(Refused::NotPlaying)
+        );
+        assert_eq!(game.put(CAT, "r3").unwrap()[1..], [finished(CAT, 2)]);
+        assert_eq!(game.turn(), Some(4));
+        game.make(4, Move::Draw).unwrap();
+        assert_eq!(game.turn(), Some(BOB), "Ann has nothing to play with");
+        game.make(BOB, Move::Leave).unwrap();
+        assert_eq!((game.is_over(), game.turn()), (true, None));
+        assert_eq!(
+            game.places(),
+            [
+                (1, ANN, Some(0)),
+                (2, CAT, Some(0)),
+                (3, 4, Some(3)),
+                (4, BOB, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_card_works_for_those_who_play_on() {
+        let hands: [&[&str]; 3] = [&["r+2"], &["y+2", "y1"], &["y2", "y3"]];
+        let mut two = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        assert_eq!(two.put(ANN, "r+2").unwrap()[1..], [finished(ANN, 1)]);
+        assert_eq!((two.turn(), two.owed()), (Some(BOB), 2));
+        // Past Ann, who is done, it goes round between the two others.
+        two.put(BOB, "y+2").unwrap();
+        assert_eq!((two.turn(), two.cards_of(CAT)), (Some(BOB), 6));
+
+        let hands: [&[&str]; 3] = [&["rs"], &["y1", "y2"], &["y3", "y4"]];
+        let mut skip = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        skip.put(ANN, "rs").unwrap();
+        assert_eq!(skip.turn(), Some(CAT));
+
+        let hands: [&[&str]; 3] = [&["rr"], &["y1", "yr"], &["y3", "y4"]];
+        let mut reverse = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        reverse.put(ANN, "rr").unwrap();
+        assert_eq!(reverse.turn(), Some(CAT));
+        // Only two are left: from now on a Reverse is a Skip.
+        reverse.time_out(&mut Rng::with_seed(1));
+        reverse.color = Color::Yellow;
+        reverse.put(BOB, "yr").unwrap();
+        assert_eq!(reverse.turn(), Some(BOB));
+    }
+
+    #[test]
+    fn with_two_players_the_first_without_cards_ends_the_game() {
+        let mut game = game(&[&["r+2"], &["y+2", "y1"]], "r7", &[]).with(Stack::Twos, true);
+        let events = game.put(ANN, "r+2").unwrap();
+        assert_eq!(events[1..], [finished(ANN, 1), drew(BOB, 2)]);
+        assert!(game.is_over());
+        assert_eq!(game.places(), [(1, ANN, Some(0)), (2, BOB, Some(4))]);
+    }
+
+    #[test]
+    fn whoever_is_late_sits_down_and_plays_after_everybody() {
+        for (clockwise, seated) in [(true, [9, ANN, BOB]), (false, [ANN, 9, BOB])] {
+            let hands: [&[&str]; 2] = [&["b1", "b2"], &["y1", "y2"]];
+            let mut game = game(&hands, "r7", &[]);
+            game.clockwise = clockwise;
+            assert!(game.may_join(9) && !game.may_join(ANN));
+            let events = game.join(9, &mut Rng::with_seed(1)).unwrap();
+            assert_eq!(events, [Event::Joined { player: 9 }, drew(9, 7)]);
+            assert_eq!((game.turn(), game.cards_of(9)), (Some(ANN), 7));
+            let seats: Vec<u64> = game.players().iter().map(|one| one.id).collect();
+            assert_eq!(seats, seated);
+            let turns: Vec<u64> = (0..3)
+                .map(|_| {
+                    let turn = game.turn().unwrap();
+                    game.time_out(&mut Rng::with_seed(1));
+                    turn
+                })
+                .collect();
+            assert_eq!(turns, [ANN, BOB, 9]);
+            check(&game);
+        }
+    }
+
+    #[test]
+    fn it_is_too_late_to_sit_down() {
+        let mut rng = Rng::with_seed(1);
+        let refused = Err(Refused::CannotJoin);
+        let hands: [&[&str]; 3] = [&["r1"], &["y1", "y2"], &["y3", "y4"]];
+
+        let mut left = game(&hands, "r7", &[]);
+        left.make(BOB, Move::Leave).unwrap();
+        assert_eq!(left.join(BOB, &mut rng), refused, "Bob gave the game up");
+
+        let mut one_done = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        one_done.put(ANN, "r1").unwrap();
+        assert_eq!(one_done.join(9, &mut rng), refused, "somebody has finished");
+
+        let mut full = Game::deal(friends(10), Rules::default(), &mut rng);
+        assert_eq!(full.join(11, &mut rng), refused, "ten are playing");
+
+        let mut few = game(&hands, "r7", &[]);
+        let six = few.deck.split_off(few.deck.len() - 6);
+        few.players[1].hand.append(&mut few.deck);
+        few.deck = six;
+        assert_eq!(
+            few.join(9, &mut rng),
+            refused,
+            "there are six cards to take"
+        );
+        few.pile.insert(0, few.players[1].hand.pop().unwrap());
+        few.join(9, &mut rng).unwrap();
+        assert_eq!(few.cards_of(9), 7);
+    }
+
+    #[test]
+    fn a_game_saved_before_there_was_a_choice_goes_on_as_it_began() {
+        let hands: [&[&str]; 2] = [&["r+2", "b1", "b2"], &["y+2", "y1"]];
+        let mut saved = serde_json::to_value(game(&hands, "r7", &[])).unwrap();
+        for new in ["rules", "owed", "over"] {
+            saved.as_object_mut().unwrap().remove(new);
+        }
+        saved["winner"] = serde_json::Value::Null;
+        for player in saved["players"].as_array_mut().unwrap() {
+            player.as_object_mut().unwrap().remove("place");
+        }
+        let mut game: Game = serde_json::from_value(saved).unwrap();
+        assert_eq!(game.rules(), Rules::CLASSIC);
+        game.put(ANN, "r+2").unwrap();
+        assert_eq!((game.turn(), game.cards_of(BOB)), (Some(ANN), 4));
     }
 
     /// Every card is in exactly one place and the turn is somebody's.
@@ -1083,7 +1501,11 @@ mod tests {
         cards.sort();
         assert_eq!(cards, new_deck());
         if let Some(turn) = game.turn() {
-            assert!(game.seat(turn).is_some(), "the turn is of one who left");
+            let seat = game.seat(turn).expect("the turn is of one who plays");
+            let owed = game.owed == 0 || !game.playable(turn).is_empty();
+            assert!(owed, "{seat} has to take the cards, and is asked");
+            let empty = |one: &&super::Player| one.hand.is_empty() && game.is_playing(one.id);
+            assert_eq!(game.players.iter().find(empty), None);
         }
         assert!(game.playable(game.players[game.turn].id).len() <= 108);
     }
@@ -1114,31 +1536,48 @@ mod tests {
         for seed in 0..300 {
             let mut rng = Rng::with_seed(seed);
             let players = 2 + seed % 9;
-            let mut game = Game::deal(friends(players), &mut rng);
+            let rules = Rules {
+                stack: [Stack::Never, Stack::Twos, Stack::Any][rng.usize(..3)],
+                to_last: rng.bool(),
+            };
+            let mut game = Game::deal(friends(players), rules, &mut rng);
             let mut steps = 0;
             while let Some(turn) = game.turn() {
                 steps += 1;
                 assert!(steps < 20_000, "game {seed} does not end");
-                if rng.u8(..50) == 0 {
-                    game.time_out(&mut rng);
-                } else {
-                    // Mostly whoever's turn it is, now and then anybody.
-                    let player = if rng.u8(..5) == 0 {
-                        rng.u64(1..=players)
-                    } else {
-                        turn
-                    };
-                    let action = some_move(&game, player, &mut rng);
-                    let before = game.clone();
-                    if game.act(player, action, &mut rng).is_err() {
-                        assert_eq!(game, before, "a refused move changed the game");
+                match rng.u8(..50) {
+                    0 => drop(game.time_out(&mut rng)),
+                    1 => {
+                        let late = rng.u64(1..=12);
+                        let may = game.may_join(late);
+                        assert_eq!(game.join(late, &mut rng).is_ok(), may);
+                    }
+                    _ => {
+                        // Mostly whoever's turn it is, now and then anybody.
+                        let player = if rng.u8(..5) == 0 {
+                            rng.u64(1..=players)
+                        } else {
+                            turn
+                        };
+                        let action = some_move(&game, player, &mut rng);
+                        let before = game.clone();
+                        if game.act(player, action, &mut rng).is_err() {
+                            assert_eq!(game, before, "a refused move changed the game");
+                        }
                     }
                 }
                 check(&game);
             }
             let places = game.places();
-            assert_eq!(places.len(), usize::try_from(players).unwrap());
-            assert_eq!((places[0].0, Some(places[0].1)), (1, game.winner()));
+            assert_eq!(places.len(), game.players.len());
+            assert_eq!(places[0].0, 1);
+            let with_cards = places
+                .iter()
+                .filter(|(_, _, left)| left.is_some_and(|left| left > 0));
+            assert!(
+                !rules.to_last || with_cards.count() <= 1,
+                "{seed}: {places:?}"
+            );
         }
     }
 }
