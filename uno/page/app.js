@@ -505,7 +505,12 @@ function placeChat() {
   const playing = !$('table').hidden;
   const { left, right } = (playing ? $('middle') : button.parentElement).getBoundingClientRect();
   const top = button.getBoundingClientRect().bottom + 6;
-  const floor = playing ? $('panel').getBoundingClientRect().top - 4 : innerHeight - 12;
+  const panel = $('panel').getBoundingClientRect();
+  // On a phone on its side the hand is beside the table, not under it.
+  const under = playing && panel.left < right;
+  let floor = under ? panel.top - 4 : innerHeight - 8;
+  // With many players and cards there is no room to read: then the row of the clock gives way.
+  if (under && floor - top < 150) floor = $('time').getBoundingClientRect().bottom;
   const width = Math.min(right - left, playing && right - left > 600 ? 304 : 416);
   const room = Math.max(60, Math.min(end - 6, floor) - top);
   chat.classList.toggle('tight', room < 240);
@@ -605,7 +610,7 @@ function show(next) {
 
   view = next;
   if (before?.step !== next.step) movedIn = null;
-  if (before?.step !== next.step || before.round !== next.round) hits.clear();
+  if (before?.step !== next.step || before?.round !== next.round) hits.clear();
   if (news) noteHits(next.events);
   if (before?.stage !== next.stage) $('help').close();
   if (before && before.round !== next.round) $('past').close();

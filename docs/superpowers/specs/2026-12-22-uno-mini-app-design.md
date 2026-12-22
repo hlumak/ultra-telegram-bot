@@ -257,12 +257,30 @@ in Ukrainian, in the tone of `src/texts.rs`.
 - A phone held upright first, from 320 px wide; also Telegram on a computer
   and in a browser. Hands of 20 cards and tables of 10 people must stay usable.
 - Cards that can be played stand out, the rest are dimmed; a tap plays one. A
-  Wild asks for the colour first.
-- Colours are told apart by a mark as well, not by colour alone.
+  Wild asks for the colour first. While others play, the whole hand is a little
+  grey, lighter than a dimmed card, so that one can still plan.
+- Colours are told apart by a mark as well, not by colour alone. A Wild on the
+  pile is painted in the colour chosen, with its mark large, and a colour that is
+  named has its mark beside it.
 - Whose turn it is stands right under the players, so that one look tells it;
-  the players asked for it there. One's own turn is on yellow.
+  the players asked for it there. One's own turn is on yellow, and so is the
+  clock in its last 10 seconds, with one more vibration.
+- What the last move did to somebody hangs on them until the next one: `+4` for
+  cards taken because of a card or for being caught, the sign for a missed turn.
+- Large arrows on the cloth show the direction of play; when it changes, the
+  cloth turns an eighth of a turn the new way.
 - What has just happened stands on strips of light paper above the hand; what
   concerns the person themself is on yellow ones.
+- The history opens over the table and from the result, newest first: a small
+  face of each card, who took how many, who was caught. It follows the game
+  while it is open and keeps the place one reads at.
+- The chat floats up over the side of the table, at most four lines for 6 seconds
+  each, never over the hand and never in the way of a tap; a switch, remembered
+  on the device, turns this off. Its panel leaves the hand and the turn free, has
+  the field on top, where no phone's keyboard covers it, and a row of quick words
+  that are sent at once. What was not taken stays in the field.
+- The buttons above the hand stay in one row, and the hand never moves when one
+  of them comes or goes.
 - What is due stands on the pile as a number, and those who are done have their
   medal instead of the number of cards.
 - Motion for a card played, drawn or dealt; none with `prefers-reduced-motion`.

@@ -108,8 +108,9 @@ export function news(events, you, whole = false) {
       case 'played':
         if (whole) {
           const { card, color } = event;
-          const what = card.color ? [cardName(card)] : [card.face === 'wild4' ? '+4, ' : '', own ? 'обираєте ' : 'обирає ', { color }];
-          lines.push({ own, card, color, parts: [who, ': ', ...what] });
+          const chosen = [own ? ' обираєте ' : ' обирає ', { color }];
+          const parts = card.color ? [': ', cardName(card)] : card.face === 'wild4' ? [': +4,', ...chosen] : chosen;
+          lines.push({ own, card, color, parts: [who, ...parts] });
           break;
         }
         if (event.wild) tell(who, own ? ' обираєте ' : ' обирає ', { color: event.color });

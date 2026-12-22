@@ -98,7 +98,7 @@ export function doily(color, way = 0) {
   ];
 
   const arrows = way ? around(8, () =>
-    svg('path', { transform: `translate(0 -66) scale(${way} 1)`, d: 'M-11 -17L11 0L-11 17L-3 0z' })) : [];
+    svg('path', { transform: `translate(0 -72) scale(${way} 1)`, d: 'M-12 -13L1 -13L12 0L1 13L-12 13L-2 0z' })) : [];
 
   const id = `doily-${(doilies += 1)}`;
   return svg('svg', { viewBox: '-104 -104 208 208', class: `doily paper-${color ?? 'white'}`, 'aria-hidden': 'true', focusable: 'false' },

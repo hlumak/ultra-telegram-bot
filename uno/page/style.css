@@ -198,7 +198,7 @@ main > section {
 /* The game. */
 #table {
   display: grid;
-  grid-template-rows: auto auto minmax(6.5rem, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(5.6rem, 1fr) auto auto;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   max-width: 60rem;
@@ -208,6 +208,9 @@ main > section {
 }
 
 #players {
+  /* What hangs on the lower edge of a player is never covered. */
+  position: relative;
+  z-index: 2;
   display: grid;
   grid-template-columns: repeat(var(--across, 5), minmax(0, 8rem));
   justify-content: center;
@@ -242,7 +245,7 @@ main > section {
   /* Side by side on the lower edge, so that neither covers the other or the number of cards. */
   & .tags {
     position: absolute;
-    inset: auto -0.3rem -0.45rem;
+    inset: auto -0.3rem -0.5rem;
     display: flex;
     justify-content: center;
     gap: 0.15rem;
@@ -276,6 +279,7 @@ main > section {
 #now {
   display: grid;
   grid-template-columns: 2.75rem minmax(0, 1fr) 2.75rem;
+  column-gap: 0.5rem;
   align-items: start;
 }
 #turn {
@@ -300,9 +304,11 @@ main > section {
   display: grid;
   place-items: center;
   container-type: size;
-  --card: min(27cqh, 24cqw, 6.5rem);
+  --cloth: min(100cqh, 72cqw, 22rem);
+  /* So that the pile stays inside the ring of arrows. */
+  --card: calc(var(--cloth) * 0.285);
 }
-#cloth { grid-area: 1 / 1; width: min(100cqh, 72cqw, 22rem); aspect-ratio: 1; }
+#cloth { grid-area: 1 / 1; width: var(--cloth); aspect-ratio: 1; }
 #pile {
   grid-area: 1 / 1;
   position: relative;
@@ -351,7 +357,7 @@ main > section {
 }
 #deck {
   position: absolute;
-  inset-inline-start: max(0px, 50cqw - min(50cqh, 36cqw, 11rem) - var(--card) * 1.1);
+  inset-inline-start: max(0px, 50cqw - var(--cloth) / 2 - var(--card) * 1.1);
   width: var(--card);
   min-height: 0;
   aspect-ratio: 2 / 3;
@@ -367,6 +373,7 @@ main > section {
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
+  vertical-align: top;
   white-space: nowrap;
   & i { display: grid; padding: 0.12rem; border-radius: 0.25rem; background: var(--sheet); color: var(--on); box-shadow: 0 0 0 1px rgb(40 20 47 / 0.35); }
   & svg { width: 1rem; height: 1rem; fill: currentColor; }
@@ -397,7 +404,7 @@ main > section {
   & bdi { min-width: 2.5ch; overflow: hidden; text-overflow: ellipsis; }
 }
 
-#panel { display: grid; gap: 0.4rem; min-width: 0; }
+#panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; min-width: 0; }
 #status {
   display: flex;
   justify-content: space-between;
@@ -418,7 +425,7 @@ main > section {
     line-height: 1.75rem;
   }
 }
-#leave { padding-inline-end: 0; }
+#leave, #status [data-past]:has(+ [hidden]) { padding-inline-end: 0; }
 #time {
   height: 0.3rem;
   border-radius: 0.15rem;
@@ -427,23 +434,35 @@ main > section {
   & i { display: block; height: 100%; background: var(--paper); transform-origin: 0 50%; }
   &.short i { background: var(--yellow); }
 }
+/* One row, however many there are: the hand must not move under a finger. */
 #calls {
   display: flex;
-  flex-wrap: wrap;
   justify-content: center;
   gap: 0.5rem;
+  height: 2.75rem;
   &:not(:has(button:not([hidden]))) { display: none; }
+  & .quiet-button { padding: 0 0.5rem; line-height: 1.2; }
+  /* More than one. */
+  &:has(button:not([hidden]) ~ button:not([hidden])) .call-button {
+    padding-inline: 0.8rem;
+    font-size: 0.85rem;
+    @media (max-width: 24rem) { padding-inline: 0.5rem; font-size: 0.75rem; }
+  }
 }
 .call-button {
-  max-width: 100%;
-  padding: 0.5rem 1.4rem;
+  min-width: min-content;
+  padding: 0.2rem 1.4rem;
   border-radius: 0.6rem;
   background: var(--yellow);
   color: var(--ink);
+  line-height: 1.15;
+  text-wrap: balance;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  & bdi { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 }
+
+/* A name may be as long as it likes. */
+#catch { min-width: 0; }
 
 #hand {
   position: relative;
@@ -490,9 +509,19 @@ main > section {
   #log { min-height: 1.675rem; }
   #turn, #turn.mine { line-height: 1.5rem; }
   #table {
-    grid-template-rows: auto auto minmax(5.6rem, 1fr) auto auto;
+    grid-template-rows: auto auto minmax(3.7rem, 1fr) auto auto;
     --below: max(0.25rem, var(--tg-safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
     gap: 0.3rem;
+  }
+}
+
+/* While there is something to call, the news lies on the edge of the cloth and leaves its place to it. */
+@media (max-height: 38rem) and (max-width: 33.99rem) {
+  #table:has(#calls button:not([hidden])) {
+    & #middle { grid-area: 3 / 1; }
+    & #log { grid-area: 3 / 1; align-self: end; z-index: 1; & p:not(:last-child) { display: none; } }
+    & #panel { grid-area: 5 / 1; }
+    & #floats { bottom: 1.9rem; }
   }
 }
 
@@ -618,6 +647,8 @@ dialog {
     -webkit-line-clamp: 3;
     overflow: hidden;
     animation: fade 6s both;
+    /* A long name leaves room for what is said. */
+    & b { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
   }
 }
 @keyframes fade { 0%, 100% { opacity: 0; } 4%, 86% { opacity: 1; } }
@@ -630,6 +661,7 @@ dialog {
   border-radius: 0.8rem;
   box-shadow: 0 0 0 1px var(--plum-lit), 0 0.5rem 1.5rem rgb(24 10 30 / 0.6);
   text-align: start;
+  overflow: hidden;
   &[open] { display: flex; flex-direction: column; gap: 0.4rem; }
 }
 #lines {
@@ -649,15 +681,19 @@ dialog {
   gap: 0.4rem;
   min-width: 0;
 }
-#quick {
+/* A row to swipe along: it fades where there is more of it. */
+#quick, .tight #tools {
   display: flex;
-  gap: 0.3rem;
   overflow-x: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
-  /* Room for the outline of a button in focus. */
-  padding: 3px;
+  /* With room for the outline of a button in focus. */
+  padding: 3px 1.5rem 3px 3px;
   margin: -3px;
+  mask-image: linear-gradient(to left, transparent, #000 1.5rem);
+}
+#quick {
+  gap: 0.3rem;
   & button {
     flex: none;
     min-width: 2.75rem;
@@ -692,14 +728,11 @@ dialog {
   & :focus-visible + i { outline: 3px solid var(--yellow); outline-offset: 2px; }
 }
 /* Little room above the hand: the switch goes to the end of the row of quick words. */
-.tight #tools {
-  display: flex;
-  overflow-x: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  padding: 3px;
-  margin: -3px;
-  & #quick { flex: none; overflow: visible; }
+.tight #quick { flex: none; overflow: visible; padding: 0; margin: 0; mask-image: none; }
+/* A mouse cannot swipe. */
+@media (hover: hover) and (pointer: fine) {
+  #chat:not(.tight) #quick { flex-wrap: wrap; padding-inline-end: 3px; mask-image: none; }
+  .tight #tools { scrollbar-width: thin; }
 }
 #chat-note { color: var(--yellow); font-size: 0.9rem; &:empty { display: none; } }
 #say {
@@ -718,6 +751,7 @@ dialog {
     /* Anything smaller, and an iPhone zooms the page in. */
     font: 1rem/1.4 system-ui, sans-serif;
     &::placeholder { color: #6d5a78; opacity: 1; }
+    &:focus-visible { outline-offset: 0; }
   }
   & button {
     display: grid;
@@ -747,6 +781,6 @@ dialog {
 
 @media (min-width: 40rem) and (min-height: 34rem) {
   #players { --between: 1rem; row-gap: 0.4rem; & li { font-size: 0.95rem; padding: 0.4rem 0.5rem; } }
-  #middle { --card: min(29cqh, 24cqw, 8rem); }
+  #middle { --cloth: min(100cqh, 72cqw, 28rem); }
   #hand { max-height: 40dvh; }
 }
