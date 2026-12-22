@@ -174,7 +174,7 @@ const ANSWERS_WINDOW: Duration = Duration::from_hours(1);
 
 /// What the words that call him begin with: his name and the ways people
 /// misspell it. "Трохи" is a word of its own and calls nobody.
-const CALLS: [&str; 4] = ["трохим", "трахим", "трохім", "трахім"];
+const CALLS: [&str; 6] = ["трохим", "трахим", "трохім", "трахім", "трохым", "трахым"];
 
 /// Whether `text` calls him: by name, in any case and with any ending
 /// ("Трохиме", "Трохима", "Трохимчику"), or by the bot's @username.
@@ -778,7 +778,8 @@ mod tests {
 
     #[test]
     fn his_name_misspelt_the_way_people_do_calls_him() {
-        for name in ["трахим", "Трахім", "трохіме"] {
+        for name in ["трахим", "Трахім", "трохіме", "трахым", "Трохым", "трохыме"]
+        {
             assert!(
                 names_him(&format!("а ти як гадаєш {name}?"), "multi_bot"),
                 "{name}"

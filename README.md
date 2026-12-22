@@ -143,8 +143,8 @@ updated daily. Nothing is installed system-wide.
 Set `LLM_API_KEY` to a key from
 [platform.claude.com](https://platform.claude.com) and the groups the bot serves
 get Трохим. He answers a message that has his name in it in any form (Трохим,
-Трохиме, Трохима) or misspelt as Трахим or Трохім, a reply to one of his own
-answers, or a mention of the bot's @username; he never speaks first and stays
+Трохиме, Трохима) or misspelt as Трахим, Трохім or Трохым, a reply to one of his
+own answers, or a mention of the bot's @username; he never speaks first and stays
 out of private chats. A name added by an edit calls him too, as long as he
 remembers the message; a correction of what he has answered does not. An admin
 who writes as the group is heard like anyone else. A reply that is nothing but
