@@ -113,15 +113,13 @@ function showRules() {
   elements.stack.value = view.rules.stack;
   elements.to_last.value = String(view.rules.to_last);
   for (const choice of $('rules').children) choice.disabled = view.starter !== view.you;
+  if ($('help').open) showHelp();
 }
 
 const mark = (color) =>
   svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svg('use', { href: `#mark-${color}` }));
 
-function showHelp() {
-  $('help-rules').replaceChildren(...help(view.rules).map((text) => make('li', '', text)));
-  $('help').showModal();
-}
+const showHelp = () => $('help-rules').replaceChildren(...help(view.rules).map((text) => make('li', '', text)));
 
 function showLobby() {
   screen('lobby');
@@ -297,7 +295,7 @@ function showPanel() {
   const turn = $('turn');
   turn.classList.toggle('mine', own);
   const place = view.players.find(({ id }) => id === view.you)?.place;
-  const role = place ? `${medal(place)} ваше місце. Ходить ` : view.playing ? 'Ходить ' : 'Ви дивитеся. Ходить ';
+  const role = place ? `Ваше місце: ${medal(place).replace('.', '')}. Ходить ` : view.playing ? 'Ходить ' : 'Ви дивитеся. Ходить ';
   if (own) turn.textContent = view.owed ? `Вам +${view.owed}` : 'Ваш хід';
   else turn.replaceChildren(role, named(nameOf(view.turn)));
 
@@ -408,6 +406,7 @@ function show(next) {
   const done = news && next.events.some((event) => event.what === 'finished' && event.player === next.you);
   if (done || (isOwnTurn() && !wasOwn)) buzz('turn');
   if (!isOwnTurn()) $('colors').close();
+  if (!next.playing) $('leaving').close();
 }
 
 function hear(message) {
@@ -512,7 +511,12 @@ function listen() {
   }));
   $('help-marks').append(...COLORS.map((color) =>
     make('li', '', make('span', `paper-${color}`, mark(color)), `${MARK[color]}: ${colorName(color)}`)));
-  for (const button of document.querySelectorAll('[data-help]')) button.addEventListener('click', showHelp);
+  for (const button of document.querySelectorAll('[data-help]')) {
+    button.addEventListener('click', () => {
+      showHelp();
+      $('help').showModal();
+    });
+  }
   $('rules').addEventListener('change', () => {
     const { stack, to_last: toLast } = $('rules').elements;
     if (!say({ type: 'rules', stack: stack.value, to_last: toLast.value === 'true' })) showRules();

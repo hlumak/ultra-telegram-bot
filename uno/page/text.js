@@ -69,7 +69,7 @@ export const help = ({ stack, to_last: toLast }) => [
   'Кладіть карту того самого кольору, числа чи знака. Немає такої, то беріть одну з колоди.',
   {
     never: 'Після +2 і +4 наступний одразу бере карти й пропускає хід.',
-    twos: 'На +2 можна покласти свою +2: наступному буде вже +4, потім +6. Хто не відповів, бере все й пропускає хід.',
+    twos: 'На +2 можна покласти свою +2: наступному буде вже +4, потім +6. Хто не відповів, бере все й пропускає хід. А на карту +4 відповісти не можна.',
     any: 'На +2 можна покласти +2 або +4, а на +4 лише +4. Карти додаються: хто не відповів, бере все й пропускає хід.',
   }[stack],
   stack === 'any'
@@ -90,6 +90,8 @@ export const help = ({ stack, to_last: toLast }) => [
 export function news(events, you) {
   const lines = [];
   let before = null;
+  // Everybody begins with the same number of cards, so theirs are no news.
+  const came = new Set(events.filter(({ what }) => what === 'joined').map(({ player }) => player));
   for (const event of events) {
     const own = event.player === you;
     const who = own ? 'Ви' : { id: event.player };
@@ -101,8 +103,7 @@ export function news(events, you) {
         if (event.passed) tell(who, own ? ' переводите: уже +' : ' переводить: уже +', String(event.passed));
         break;
       case 'drew':
-        // Everybody begins with the same number of cards.
-        if (!follows('joined')) tell(who, own ? ' берете ' : ' бере ', event.count === 1 ? 'карту' : cards(event.count));
+        if (!came.has(event.player)) tell(who, own ? ' берете ' : ' бере ', event.count === 1 ? 'карту' : cards(event.count));
         break;
       case 'skipped':
         if (follows('drew')) lines.at(-1).parts.push(own ? ' і пропускаєте хід' : ' і пропускає хід');

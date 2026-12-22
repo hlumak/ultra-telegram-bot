@@ -466,6 +466,8 @@ dialog {
 #help {
   text-align: start;
   & h1, & .main-button { text-align: center; }
+  /* Focused so that the text is read, and seen, from its beginning. */
+  & h1 { outline: none; }
   & ul { display: grid; gap: 0.6rem; }
 }
 #help-marks {

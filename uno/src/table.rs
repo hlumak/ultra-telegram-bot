@@ -1128,19 +1128,25 @@ mod tests {
             .unwrap();
 
         let top = u64::from(u8::from(table.game().top()));
-        for id in [ANN, BOB, CAT, 9] {
-            let mut allowed = vec![top];
-            let players = table.game().players();
-            if let Some(player) = players.iter().find(|player| player.id == id) {
-                allowed.extend(player.hand.iter().map(|card| u64::from(u8::from(*card))));
+        for sits in [false, true] {
+            if sits {
+                table.act(9, Action::Sit, now).unwrap();
+                table.enter(10, "Another".to_owned(), now);
             }
-            let mut found = Vec::new();
-            cards_in(&table.seen(id, now), &mut found);
-            assert!(found.len() >= allowed.len(), "{id} does not see their own");
-            assert!(found.iter().all(|card| allowed.contains(card)), "{id}");
+            assert_eq!(table.seen(9, now)["playing"], sits);
+            assert_eq!(table.seen(9, now)["hand"] == json!([]), !sits);
+            for id in [ANN, BOB, CAT, 9, 10] {
+                let mut allowed = vec![top];
+                let players = table.game().players();
+                if let Some(player) = players.iter().find(|player| player.id == id) {
+                    allowed.extend(player.hand.iter().map(|card| u64::from(u8::from(*card))));
+                }
+                let mut found = Vec::new();
+                cards_in(&table.seen(id, now), &mut found);
+                assert!(found.len() >= allowed.len(), "{id} does not see their own");
+                assert!(found.iter().all(|card| allowed.contains(card)), "{id}");
+            }
         }
-        assert_eq!(table.seen(9, now)["playing"], false);
-        assert_eq!(table.seen(9, now)["hand"], json!([]));
         let text = table.seen(ANN, now).to_string();
         assert!(!text.contains(&table.people[&BOB].key), "a key got out");
     }
