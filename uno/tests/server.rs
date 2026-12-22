@@ -506,8 +506,31 @@ async fn the_page_comes_with_a_content_policy() {
     assert!(!policy.contains("unsafe"), "{policy}");
     assert_eq!(page.headers()["x-content-type-options"], "nosniff");
 
-    // A page the browser has already is not sent again.
     let etag = page.headers()["etag"].to_str().unwrap().to_owned();
+    // Everything the page names is there, and of the right kind.
+    let html = page.text().await.unwrap();
+    let kinds = [
+        ("style.css", "text/css; charset=utf-8"),
+        ("app.js", "text/javascript; charset=utf-8"),
+        ("cards.js", "text/javascript; charset=utf-8"),
+        ("net.js", "text/javascript; charset=utf-8"),
+        ("text.js", "text/javascript; charset=utf-8"),
+        ("unbounded.woff2", "font/woff2"),
+    ];
+    let mut known = html;
+    for (name, kind) in kinds {
+        let file = server.get(&format!("/{name}")).await;
+        assert_eq!(
+            (file.status().as_u16(), &file.headers()["content-type"]),
+            (200, &kind.parse().unwrap())
+        );
+        assert!(known.contains(name), "nothing uses {name}");
+        if kind.starts_with("text/javascript") {
+            known += &file.text().await.unwrap();
+        }
+    }
+
+    // A page the browser has already is not sent again.
     let again = reqwest::Client::new()
         .get(format!("http://{}/", server.address))
         .header("if-none-match", etag)

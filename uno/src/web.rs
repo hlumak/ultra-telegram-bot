@@ -44,15 +44,26 @@ const TIMES_TO_ASK: u32 = 90;
 /// Scripts come from here and from Telegram, and only Telegram's web clients
 /// may show the page inside theirs.
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self' https://telegram.org; \
-     style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+     style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; \
      form-action 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org";
 
 /// The files of the page, built into the program.
-const PAGE: [(&str, &str, &str); 1] = [(
-    "",
-    "text/html; charset=utf-8",
-    include_str!("../page/index.html"),
-)];
+const PAGE: [(&str, &str, &[u8]); 7] = [
+    ("", HTML, include_bytes!("../page/index.html")),
+    ("style.css", CSS, include_bytes!("../page/style.css")),
+    ("app.js", SCRIPT, include_bytes!("../page/app.js")),
+    ("cards.js", SCRIPT, include_bytes!("../page/cards.js")),
+    ("net.js", SCRIPT, include_bytes!("../page/net.js")),
+    ("text.js", SCRIPT, include_bytes!("../page/text.js")),
+    (
+        "unbounded.woff2",
+        "font/woff2",
+        include_bytes!("../page/unbounded.woff2"),
+    ),
+];
+const HTML: &str = "text/html; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const SCRIPT: &str = "text/javascript; charset=utf-8";
 
 pub struct Server {
     pub bot: Bot,
