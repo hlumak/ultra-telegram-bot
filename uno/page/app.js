@@ -9,6 +9,8 @@ import {
 const TURN_MS = 60_000;
 /** The least of a card in hand that must stay in sight to be tapped. */
 const FINGER = 44;
+/** A tap so soon after another is the rest of a double tap, not a wish of its own. */
+const DOUBLE_TAP = 400;
 
 const $ = (id) => document.getElementById(id);
 const telegram = window.Telegram?.WebApp;
@@ -19,6 +21,9 @@ let send = () => false;
 let view = null;
 /** The step a move was already made in: a second tap does nothing. */
 let movedIn = null;
+/** When the person last moved, or was asked for a colour. */
+let actedAt = -DOUBLE_TAP;
+const isDoubleTap = () => performance.now() - actedAt < DOUBLE_TAP;
 let deadline = 0;
 
 // --- Telegram around the page
@@ -418,9 +423,11 @@ function say(message) {
 
 /** Makes a move of this turn, once. */
 function move(message) {
-  if (movedIn === view.step) return;
+  // With two players the turn may come back before a double tap is over.
+  if (movedIn === view.step || isDoubleTap()) return;
   if (say({ ...message, step: view.step })) {
     movedIn = view.step;
+    actedAt = performance.now();
     buzz('move');
   }
 }
@@ -429,13 +436,14 @@ let wild = null;
 
 function tap(id) {
   const card = view.hand.find((one) => one.id === id);
-  if (!card) return;
+  if (!card || isDoubleTap()) return;
   if (!isOwnTurn()) {
     hint(NOPE.not_your_turn);
   } else if (!card.playable) {
     hint(view.drawn !== null ? NOPE.only_the_drawn_card : card.face === 'wild4' ? WILD4_WAITS : NOPE.does_not_fit);
   } else if (card.color === null) {
     wild = id;
+    actedAt = performance.now();
     $('colors').returnValue = '';
     $('colors').showModal();
   } else {
@@ -448,7 +456,7 @@ function dismissable(dialog) {
   if ('closedBy' in HTMLDialogElement.prototype) return;
   dialog.addEventListener('click', ({ clientX: x, clientY: y, detail }) => {
     const { left, right, top, bottom } = dialog.getBoundingClientRect();
-    if (detail && (x < left || x > right || y < top || y > bottom)) dialog.close();
+    if (detail && !isDoubleTap() && (x < left || x > right || y < top || y > bottom)) dialog.close();
   });
 }
 
@@ -474,6 +482,10 @@ function listen() {
     button.value = color;
     return button;
   }));
+  // The dialog opens under a finger that may still be tapping.
+  for (const [id, event] of [['petals', 'click'], ['colors', 'cancel']]) {
+    $(id).addEventListener(event, (early) => isDoubleTap() && early.preventDefault());
+  }
   $('colors').addEventListener('close', ({ target }) => {
     if (COLORS.includes(target.returnValue)) move({ type: 'play', card: wild, color: target.returnValue });
     target.returnValue = '';
@@ -507,7 +519,11 @@ function begin() {
     notice('unknown_table');
     return;
   }
-  send = connect({ code, initData }, hear, (connected) => ($('offline').hidden = connected));
+  send = connect({ code, initData }, hear, (connected) => {
+    $('offline').hidden = connected;
+    // A move may have been lost on the way; one that was not has changed the step.
+    movedIn = null;
+  });
 }
 
 begin();

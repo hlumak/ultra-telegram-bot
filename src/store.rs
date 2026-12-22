@@ -441,6 +441,17 @@ impl Store {
         Ok(())
     }
 
+    /// Counts the time of a table nobody has opened yet from `now` on.
+    pub async fn renew_unopened_uno_table(&self, code: &str, now: i64) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE uno_tables SET heard_at = ?2 WHERE code = ?1 AND stage IS NULL",
+                params![code, now],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Records what the web server told about the table with this code. A
     /// round after the first has no message until it gets one of its own.
     pub async fn hear_of_uno_table(

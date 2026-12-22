@@ -29,10 +29,11 @@ FAKE=/run/fake
 last=${*: -1}
 name=${last%.service}
 case $1 in
-  cat) [[ -f /etc/systemd/system/$name.service ]] ;;
+  is-enabled) [[ -f /etc/systemd/system/$name.service && ! -f $FAKE/$name.disabled ]] ;;
   show) cat "$FAKE/$name.id" 2>/dev/null ;;
   is-active) [[ -f $FAKE/$name.up ]] ;;
   stop | restart)
+    [[ $1 == restart && -f $FAKE/$name.stuck ]] && exit 1
     echo "$1 $name" >>"$FAKE/calls"
     rm -f "$FAKE/$name.up"
     if [[ -f $FAKE/$name.pid ]]; then
@@ -50,7 +51,7 @@ case $1 in
     fi
     touch "$FAKE/$name.up"
     if [[ $name == ultra-uno ]]; then
-      port=$(sed -n 's/^UNO_WEB_ADDR=.*://p' "$dir/.env")
+      port=$(sed -n 's/^UNO_WEB_ADDR=.*:\([0-9]*\).*/\1/p' "$dir/.env")
       setsid perl -MIO::Socket::INET -e '
         my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0], Listen => 5, ReuseAddr => 1) or die;
         while (my $c = $s->accept) {
@@ -72,6 +73,18 @@ STANDIN
 last=${*: -1}
 cat "/run/fake/log.${last#_SYSTEMD_INVOCATION_ID=}" 2>/dev/null
 STANDIN
+  # The real ones, unless the disk is "full" for what a case names
+  for tool in install mv; do
+    cat >"/usr/local/bin/$tool" <<STANDIN
+#!/usr/bin/env bash
+if [[ -f /run/fake/no-$tool && " \$* " == *" \$(cat /run/fake/no-$tool) "* ]]; then
+  echo "$tool: No space left on device" >&2
+  exit 1
+fi
+exec /usr/bin/$tool "\$@"
+STANDIN
+    chmod +x "/usr/local/bin/$tool"
+  done
   chmod +x /usr/local/bin/systemctl /usr/local/bin/journalctl
 }
 
@@ -128,7 +141,7 @@ holds() { [[ $(tail -c +6 "$1") == "$2" ]]; }
 restarted() { [[ $(sort $FAKE/calls 2>/dev/null | tr '\n' ',') == "$1" ]]; }
 revision() { [[ $(cat $BOT/REVISION) == "$1" ]]; }
 says() { grep -qF -- "$1" <<<"$said"; }
-no_litter() { ! compgen -G '/var/tmp/ultra-telegram-bot.*' >/dev/null; }
+no_litter() { ! compgen -G '/var/tmp/ultra-telegram-bot.*' >/dev/null && ! compgen -G '/opt/*/*.new' >/dev/null; }
 healthy() { curl -fs -o /dev/null http://127.0.0.1:7200/health; }
 
 BOT_FILE=$BOT/ultra-potuzhniy-bot
@@ -219,6 +232,46 @@ echo "the web server listens on another port"
 server; echo 'UNO_WEB_ADDR=127.0.0.1:7300' >$UNO/.env; pack "old bot" "new uno"; deploy
 check "succeeds" succeeded
 check "the new web server is in place" holds $UNO_FILE "new uno"
+
+echo "the address is in quotes"
+server; echo 'UNO_WEB_ADDR="127.0.0.1:7200"' >$UNO/.env; pack "old bot" "new uno"; deploy
+check "succeeds" succeeded
+check "the new web server is in place" holds $UNO_FILE "new uno"
+
+echo "the web server is switched off"
+server; systemctl stop ultra-uno; touch $FAKE/ultra-uno.disabled; rm $FAKE/calls; pack "new bot" "broken uno"; deploy
+check "succeeds" succeeded
+check "the new bot is in place" holds $BOT_FILE "new bot"
+check "the web server is left alone" holds $UNO_FILE "old uno"
+check "only the bot restarted" restarted "restart ultra-potuzhniy-bot,"
+
+echo "no room for the second program"
+server; echo "$BOT_FILE.new" >$FAKE/no-install; pack "new bot" "new uno"; deploy
+check "fails" failed
+check "says so" says "FAILED"
+check "the old bot stays" holds $BOT_FILE "old bot"
+check "the old web server stays" holds $UNO_FILE "old uno"
+check "nothing restarted" restarted ""
+check "the revision is the old one" revision $OLD
+check "nothing is left behind" no_litter
+rm $FAKE/no-install; deploy
+check "the next try brings both" restarted "restart ultra-potuzhniy-bot,restart ultra-uno,"
+
+echo "the second program cannot be put in place"
+server; echo "$BOT_FILE.new" >$FAKE/no-mv; pack "new bot" "new uno"; deploy
+check "fails" failed
+check "the old bot stays" holds $BOT_FILE "old bot"
+check "the old web server is back" holds $UNO_FILE "old uno"
+check "the old web server answers" healthy
+check "the revision is the old one" revision $OLD
+check "says what it did" says "rolled back to ${OLD:0:7}"
+check "nothing is left behind" no_litter
+
+echo "a restart that does not happen"
+server; touch $FAKE/ultra-potuzhniy-bot.stuck; pack "new bot" "old uno"; deploy
+check "is not taken for a new bot" failed
+check "the old bot is back" holds $BOT_FILE "old bot"
+check "the revision is the old one" revision $OLD
 
 refused() {
   check "fails" failed

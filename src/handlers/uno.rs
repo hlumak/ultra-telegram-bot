@@ -169,6 +169,10 @@ pub async fn command(app: &App, uno: &Uno, message: &Message) -> Result<()> {
     let live = (old.as_ref())
         .filter(|table| is_alive(table) && !matches!(table.stage, Some(Stage::Finished { .. })));
     let (table, farewell) = if let Some(table) = live {
+        // The new button has to work for as long as that of a new table.
+        app.store
+            .renew_unopened_uno_table(&table.code, now())
+            .await?;
         (table.clone(), describe(table.stage.as_ref()))
     } else {
         let table = UnoTable {
@@ -883,7 +887,9 @@ mod tests {
         let quiet = silent(None, 29 * 60);
         app.store.set_uno_table(&quiet).await.unwrap();
         app.handle(group_message("/uno")).await;
-        assert_eq!(stored(&app).await.code, CODE);
+        let same = stored(&app).await;
+        assert_eq!(same.code, CODE);
+        assert!(now() - same.heard_at < 60, "the new button works for long");
     }
 
     #[tokio::test]

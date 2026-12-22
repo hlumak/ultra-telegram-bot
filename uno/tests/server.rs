@@ -142,6 +142,10 @@ struct Server {
 
 impl Server {
     async fn start(bot: &Bot, games: &Path) -> Self {
+        Self::start_waiting(bot, games, Duration::from_millis(500)).await
+    }
+
+    async fn start_waiting(bot: &Bot, games: &Path, hello_within: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let config = Config {
@@ -149,7 +153,7 @@ impl Server {
             web: address,
             secret: SECRET.to_owned(),
             games: games.to_owned(),
-            hello_within: Duration::from_millis(500),
+            hello_within,
         };
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(uno::serve(listener, config, async move {
@@ -546,4 +550,44 @@ async fn the_page_comes_with_a_content_policy() {
             "{missing}"
         );
     }
+}
+
+/// The unit gives the server 64 MB, and nobody has to say who they are to
+/// open a connection.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn silent_connections_take_little_memory() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SILENT: usize = 300;
+    fn memory_kb() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+        (line.unwrap().split_whitespace().nth(1).unwrap())
+            .parse()
+            .unwrap()
+    }
+
+    let games = tempfile::tempdir().unwrap();
+    let bot = Bot::start().await;
+    let server = Server::start_waiting(&bot, games.path(), PATIENCE).await;
+    let before = memory_kb();
+    let mut connections = Vec::new();
+    for _ in 0..SILENT {
+        let mut stream = TcpStream::connect(server.address).await.unwrap();
+        let hello = format!(
+            "GET /ws HTTP/1.1\r\nHost: {0}\r\nOrigin: http://{0}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            server.address
+        );
+        stream.write_all(hello.as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        stream.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 101");
+        connections.push(stream);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let each = memory_kb().saturating_sub(before) / SILENT;
+    assert!(each < 48, "{each} KB for a connection");
 }

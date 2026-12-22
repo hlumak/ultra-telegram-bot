@@ -30,6 +30,9 @@ const CONNECTIONS: usize = 500;
 /// The first message carries what Telegram says about the person.
 const LONGEST_HELLO: usize = 8 * 1024;
 const LONGEST_MESSAGE: usize = 2 * 1024;
+/// Every connection has a buffer of this size from its first moment on. With
+/// the usual 128 KB, silent ones alone could use up the server's memory.
+const READ_BUFFER: usize = 4 * 1024;
 const MESSAGES_A_SECOND: u32 = 20;
 /// Proxies on the way drop a connection that is silent for about 100 seconds.
 const PING: Duration = Duration::from_secs(30);
@@ -187,6 +190,7 @@ async fn connect(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     upgrade
+        .read_buffer_size(READ_BUFFER)
         .max_message_size(LONGEST_HELLO)
         .max_frame_size(LONGEST_HELLO)
         .on_upgrade(async move |socket| {

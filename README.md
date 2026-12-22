@@ -290,9 +290,12 @@ server: a release build keeps every core busy for minutes. The one CI builds on
 
 `ultra-uno` runs under a user of its own, from `/opt/ultra-uno`. Its unit,
 [`deploy/ultra-uno.service`](deploy/ultra-uno.service), caps it at 64 MB, lets it
-write only the games and reach only the machine itself. Once, as root:
+write only the games and reach only the machine itself. Once, as root, with
+`deploy.sh`, the unit and a `.env` copied over from `deploy/` and your machine:
 
 ```sh
+# The deploy script has to know of the second program before the first such deploy
+install -m 700 deploy.sh /opt/ultra-telegram-bot/deploy.sh
 useradd --system --home-dir /opt/ultra-uno --no-create-home --shell /usr/sbin/nologin ultra-uno
 install -d -m 755 /opt/ultra-uno
 install -d -o ultra-uno -g ultra-uno -m 700 /opt/ultra-uno/data
@@ -302,8 +305,11 @@ cp ultra-uno.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable ultra-uno
 ```
 
-The next automatic deploy brings the program and starts it; by hand, put it at
-`/opt/ultra-uno/ultra-uno` and `systemctl start ultra-uno`. Then the address:
+The next automatic deploy brings the program and starts it. If there is nothing
+to push, re-run the last Deploy in the Actions tab; or put the program at
+`/opt/ultra-uno/ultra-uno` by hand and `systemctl start ultra-uno`. To switch the
+game off, `systemctl disable --now ultra-uno`: deploys then leave it alone. Then
+the address:
 
 ```sh
 curl -fsSL https://tailscale.com/install.sh | sh
@@ -324,7 +330,8 @@ tests). On `main` it also builds the two release binaries, and
 their sha256, keeps the previous ones and restarts the program that changed. It
 waits up to a minute for the bot to log `running as @…` and for `ultra-uno` to
 answer at `/health`. If either does not happen, the previous binaries go back and
-the deploy fails. `ultra-uno` is left out while its service is not installed. Logs
+the deploy fails. `ultra-uno` is left out while its service is not installed or is
+disabled. Logs
 are in `/var/log/ultra-telegram-bot-deploy/`; the live commit is in
 `/opt/ultra-telegram-bot/REVISION`.
 

@@ -10,7 +10,7 @@
 #   /opt/ultra-telegram-bot/deploy.sh <commit sha> <sha256> < build.tar
 #
 # Only the program that changed is replaced and restarted. The web server is
-# left out while its service, ultra-uno, is not installed.
+# left out while its service, ultra-uno, is not installed or is disabled.
 #
 # It lives at /opt/ultra-telegram-bot/deploy.sh, owned by root. Deploys do not
 # replace it: a change to this file is copied over by hand. deploy/test.sh
@@ -42,7 +42,8 @@ die() {
   exit 1
 }
 
-installed() { systemctl cat "$1.service" >/dev/null 2>&1; }
+# Not installed, or switched off with `systemctl disable --now`
+in_use() { systemctl is-enabled -q "$1" 2>/dev/null; }
 invocation() { systemctl show -p InvocationID --value "$1"; }
 
 # Whether this run of a program says it works: the bot in its log, the web
@@ -53,19 +54,19 @@ works() {
     # Not a pipe: under pipefail, grep -q stopping early fails journalctl
     grep -qF "$READY_LINE" < <(journalctl -q -o cat "_SYSTEMD_INVOCATION_ID=$id")
   else
-    address=$(sed -n 's/^UNO_WEB_ADDR=//p' /opt/ultra-uno/.env 2>/dev/null | tail -n 1)
+    address=$(sed -n 's/^UNO_WEB_ADDR=//p' /opt/ultra-uno/.env 2>/dev/null | tail -n 1 | tr -d "\"' \r")
     curl -fs -m 2 -o /dev/null "http://${address:-127.0.0.1:7200}/health"
   fi
 }
 
-# Succeeds once the running process works and is still the same process a few
-# seconds later; a build that crashes is restarted by systemd under a new
-# invocation id, which fails the check.
+# Succeeds once a process started after the run `before` works and is still the
+# same process a few seconds later; a build that crashes is restarted by systemd
+# under a new invocation id, which fails the check.
 ready() {
-  local name=$1 id i
+  local name=$1 before=$2 id i
   for ((i = 0; i < READY_SECONDS; i++)); do
     id=$(invocation "$name")
-    if [[ -n $id ]] && works "$name" "$id"; then
+    if [[ -n $id && $id != "$before" ]] && works "$name" "$id"; then
       sleep "$SETTLE_SECONDS"
       [[ $(invocation "$name") == "$id" ]] && systemctl is-active -q "$name"
       return
@@ -81,14 +82,80 @@ show_log() {
   [[ -n $id ]] && journalctl -q -o cat "_SYSTEMD_INVOCATION_ID=$id" | tail -n 15 | sed 's/^/  | /'
 }
 
-# Puts a file in a program's place in one step, so there is always a whole one.
-put() {
-  install -o root -g root -m 755 "$1" "$2.new"
-  mv -f "$2.new" "$2"
+# The steps of a deploy. They work on what `run` declares: sha, staged, old,
+# changed, restart and failed.
+
+# Lays everything out next to what is live, which stays as it is: whatever can
+# run out of room does so here.
+prepare() {
+  local name binary
+  printf '%s\n' "$old" >"$APP_DIR/REVISION.prev" || return 1
+  printf '%s\n' "$sha" >"$APP_DIR/REVISION.new" || return 1
+  for name in "${changed[@]}"; do
+    binary=${BINARY[$name]}
+    rm -f "$binary.prev"
+    install -o root -g root -m 755 "$staged/$name" "$binary.new" || return 1
+    [[ ! -e $binary ]] || cp -p "$binary" "$binary.prev" || return 1
+  done
+}
+
+forget_new() {
+  local name
+  rm -f "$APP_DIR/REVISION.new"
+  for name in "${changed[@]}"; do rm -f "${BINARY[$name]}.new"; done
+}
+
+# Restarts what has to be, and waits for all of it. Says in `failed` what did
+# not come up.
+restart_all() {
+  local name
+  local -A before=()
+  failed=
+  for name in "${restart[@]}"; do
+    [[ -e ${BINARY[$name]} ]] || continue
+    before[$name]=$(invocation "$name")
+    systemctl restart "$name" || true
+  done
+  for name in "${restart[@]}"; do
+    [[ -e ${BINARY[$name]} ]] || continue
+    if ready "$name" "${before[$name]}"; then
+      say "$name is up"
+    else
+      failed=$name
+      return 1
+    fi
+  done
+}
+
+go_live() {
+  local name
+  failed=
+  for name in "${changed[@]}"; do
+    # In one step, so there is always a whole program in place
+    mv -f "${BINARY[$name]}.new" "${BINARY[$name]}" || return 1
+  done
+  mv -f "$APP_DIR/REVISION.new" "$APP_DIR/REVISION" || return 1
+  restart_all
+}
+
+go_back() {
+  local name binary
+  for name in "${changed[@]}"; do
+    binary=${BINARY[$name]}
+    if [[ -e $binary.prev ]]; then
+      mv -f "$binary.prev" "$binary" || return 1
+    else
+      # There was none before: nothing to go back to
+      systemctl stop "$name" || true
+      rm -f "$binary"
+    fi
+  done
+  mv -f "$APP_DIR/REVISION.prev" "$APP_DIR/REVISION" || return 1
+  restart_all
 }
 
 run() {
-  local sha=$1 staged=$2 old name binary failed=
+  local sha=$1 staged=$2 old name failed=
   local -a changed=() restart=()
   STAGED=$staged
   exec 9>/run/lock/ultra-telegram-bot-deploy.lock
@@ -100,8 +167,8 @@ run() {
   # The game's server first: it is up in no time, the bot has to sign in
   for name in "$UNO" "$BOT"; do
     [[ -e $staged/$name ]] || continue
-    if [[ $name == "$UNO" ]] && ! installed "$UNO"; then
-      say "$UNO is not installed on this server: left out"
+    if [[ $name == "$UNO" ]] && ! in_use "$UNO"; then
+      say "$UNO is not installed on this server, or is disabled: left out"
     elif ! cmp -s "$staged/$name" "${BINARY[$name]}"; then
       changed+=("$name")
       restart+=("$name")
@@ -113,54 +180,28 @@ run() {
     fi
   done
 
-  printf '%s\n' "$old" >"$APP_DIR/REVISION.prev"
-  for name in "${changed[@]}"; do
-    binary=${BINARY[$name]}
-    rm -f "$binary.prev"
-    [[ ! -e $binary ]] || cp -p "$binary" "$binary.prev"
-    put "$staged/$name" "$binary"
-  done
-  printf '%s\n' "$sha" >"$APP_DIR/REVISION"
-
-  for name in "${restart[@]}"; do systemctl restart "$name" || true; done
-  for name in "${restart[@]}"; do
-    if ! ready "$name"; then
-      failed=$name
-      break
-    fi
-    say "$name is up"
-  done
-  if [[ -z $failed ]]; then
+  if ! prepare; then
+    forget_new
+    die "the new build cannot be laid out next to the live one; nothing changed"
+  fi
+  if go_live; then
     say "live: ${sha:0:7}"
     return 0
   fi
 
-  say "$failed of ${sha:0:7} did not come up within ${READY_SECONDS}s; its log:"
-  show_log "$failed" || true
+  if [[ -n $failed ]]; then
+    say "$failed of ${sha:0:7} did not come up within ${READY_SECONDS}s; its log:"
+    show_log "$failed" || true
+  else
+    say "${sha:0:7} could not be put in place"
+  fi
   say "putting ${old:0:7} back"
-  cp -p "$APP_DIR/REVISION.prev" "$APP_DIR/REVISION"
-  for name in "${changed[@]}"; do
-    binary=${BINARY[$name]}
-    if [[ -e $binary.prev ]]; then
-      put "$binary.prev" "$binary"
-    else
-      # There was none before: nothing to go back to
-      systemctl stop "$name" || true
-      rm -f "$binary"
-    fi
-  done
-  failed=
-  for name in "${restart[@]}"; do
-    [[ ! -e ${BINARY[$name]} ]] || systemctl restart "$name" || true
-  done
-  for name in "${restart[@]}"; do
-    if [[ -e ${BINARY[$name]} ]] && ! ready "$name"; then
-      show_log "$name" || true
-      failed+=" $name"
-    fi
-  done
-  [[ -z $failed ]] || die "the previous build did not come up either (${failed# }); the server needs a look by hand"
-  die "rolled back to ${old:0:7}"
+  forget_new
+  if go_back; then
+    die "rolled back to ${old:0:7}"
+  fi
+  [[ -z $failed ]] || show_log "$failed" || true
+  die "the previous build did not come up either (${failed:-files}); the server needs a look by hand"
 }
 
 is_program() { [[ $(head -c 4 "$1" | od -An -tx1 | tr -d ' \n') == 7f454c46 ]]; }

@@ -4,6 +4,8 @@
 const DELAYS = [1, 2, 4, 8, 15];
 /** After being hidden this long the connection may be dead without knowing it. */
 const MAY_BE_DEAD = 5000;
+/** The server answers everything it is told, so a longer silence is a dead connection. */
+const ANSWER_WITHIN = 5000;
 
 /**
  * @param {{ code: string, initData: string }} pass what lets the person in
@@ -16,6 +18,7 @@ export function connect({ code, initData }, hear, changed) {
   let welcome = false;
   let failures = 0;
   let timer = 0;
+  let unanswered = 0;
   let over = false;
   let hiddenAt = null;
 
@@ -28,7 +31,11 @@ export function connect({ code, initData }, hear, changed) {
       const hello = key ? { type: 'back', code, key } : { type: 'enter', code, init_data: initData };
       own.send(JSON.stringify(hello));
     };
-    own.onmessage = ({ data }) => own === socket && take(JSON.parse(data));
+    own.onmessage = ({ data }) => {
+      if (own !== socket) return;
+      answered();
+      take(JSON.parse(data));
+    };
     own.onclose = () => own === socket && lost();
   }
 
@@ -57,7 +64,13 @@ export function connect({ code, initData }, hear, changed) {
     hear(message);
   }
 
+  function answered() {
+    clearTimeout(unanswered);
+    unanswered = 0;
+  }
+
   function lost() {
+    answered();
     socket = null;
     if (welcome) changed(false);
     welcome = false;
@@ -67,6 +80,7 @@ export function connect({ code, initData }, hear, changed) {
   }
 
   function drop() {
+    answered();
     const old = socket;
     socket = null;
     welcome = false;
@@ -93,6 +107,10 @@ export function connect({ code, initData }, hear, changed) {
   return (message) => {
     if (!welcome || socket?.readyState !== WebSocket.OPEN) return false;
     socket.send(JSON.stringify(message));
+    unanswered ||= setTimeout(() => {
+      changed(false);
+      open();
+    }, ANSWER_WITHIN);
     return true;
   };
 }
