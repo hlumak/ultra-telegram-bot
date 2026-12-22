@@ -9,6 +9,8 @@ mod config;
 mod downloader;
 mod games;
 mod handlers;
+mod init_data;
+mod link;
 mod llm;
 mod media_links;
 mod members;
@@ -34,6 +36,7 @@ use frankenstein::AsyncTelegramApi;
 use frankenstein::methods::{GetUpdatesParams, SetMyCommandsParams};
 use frankenstein::types::AllowedUpdate;
 use frankenstein::updates::UpdateContent;
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -43,6 +46,7 @@ use crate::command::Command;
 use crate::config::{Config, bot_id_from_token};
 use crate::downloader::{Downloader, Settings};
 use crate::handlers::admin;
+use crate::handlers::uno::Uno;
 use crate::llm::Llm;
 use crate::members::Members;
 use crate::rates::Rates;
@@ -80,20 +84,26 @@ async fn run() -> Result<()> {
         .init();
 
     let config = Config::from_env()?;
-    let app = Arc::new(start(&config).await?);
+    let (app, uno_link) = start(&config).await?;
+    let app = Arc::new(app);
+    let link = uno_link.map(|listener| link::listen(Arc::clone(&app), listener));
     info!("running as @{}", app.bot_username);
 
     poll(&app).await;
 
     info!("shutting down");
+    if let Some(link) = link {
+        link.stop().await;
+    }
     if let Some(members) = Arc::into_inner(app).and_then(|app| app.members) {
         members.shutdown().await;
     }
     Ok(())
 }
 
-/// Connects everything the bot needs before it starts answering.
-async fn start(config: &Config) -> Result<App> {
+/// Connects everything the bot needs before it starts answering. With the
+/// game of UNO comes the listener its web server is to be answered through.
+async fn start(config: &Config) -> Result<(App, Option<TcpListener>)> {
     let api = config
         .bot_api_url
         .as_deref()
@@ -138,8 +148,10 @@ async fn start(config: &Config) -> Result<App> {
         }
     };
 
+    let (uno, uno_link) = play_uno(config).await.unzip();
+
     let commands = SetMyCommandsParams::builder()
-        .commands(Command::menu())
+        .commands(Command::menu(uno.is_some()))
         .build();
     if let Err(error) = bot.set_my_commands(&commands).await {
         warn!("could not register the command menu: {error}");
@@ -148,7 +160,7 @@ async fn start(config: &Config) -> Result<App> {
     let rates = Rates::new(bot.http(), rates::COINBASE.to_owned());
 
     if let Some(admin_id) = config.admin_id {
-        admin::list_command(&bot, admin_id).await;
+        admin::list_command(&bot, admin_id, uno.is_some()).await;
     } else {
         warn!("ADMIN_ID is not set: the bot is open to everyone");
     }
@@ -167,7 +179,7 @@ async fn start(config: &Config) -> Result<App> {
         info!("LLM_API_KEY is not set: Трохим is switched off");
     }
 
-    Ok(App::new(
+    let app = App::new(
         bot,
         me.id,
         me.username.unwrap_or_default(),
@@ -177,7 +189,31 @@ async fn start(config: &Config) -> Result<App> {
         rates,
     )
     .owned_by(config.admin_id)
-    .talking_through(llm))
+    .talking_through(llm)
+    .playing_uno(uno);
+    Ok((app, uno_link))
+}
+
+/// Gets ready for the game of UNO, if it is set up. The rest of the bot
+/// works without it, so trouble here only switches the game off.
+async fn play_uno(config: &Config) -> Option<(Uno, TcpListener)> {
+    let Some(uno) = &config.uno else {
+        info!("UNO_APP is not set: there is no game of UNO");
+        return None;
+    };
+    match TcpListener::bind(uno.bot_address).await {
+        Ok(listener) => {
+            info!("the UNO web server is answered on {}", uno.bot_address);
+            Some((Uno::new(uno, &config.bot_token), listener))
+        }
+        Err(error) => {
+            warn!(
+                "UNO is switched off: cannot listen on {}: {error}",
+                uno.bot_address
+            );
+            None
+        }
+    }
 }
 
 /// Long-polls for messages and button presses and handles each one in its own task, until a

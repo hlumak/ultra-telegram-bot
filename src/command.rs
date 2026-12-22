@@ -24,12 +24,14 @@ pub enum Command {
     SaveQuote,
     /// `/qd`: remove a sticker from the pack of the group.
     DropQuote,
+    /// `/uno`: gather a game of UNO.
+    Uno,
     /// `/admin`: the owner's panel. Not in the menu: it is for one person.
     Admin,
 }
 
 /// The commands shown in Telegram's `/` menu, with their descriptions.
-const MENU: [(&str, &str); 11] = [
+const MENU: [(&str, &str); 12] = [
     ("tag_all", "Тегнути всіх учасників групи"),
     ("tag_all_without_msg", "Тегнути всіх без повідомлення"),
     ("set_tag_msg", "Змінити повідомлення для тегування"),
@@ -40,8 +42,11 @@ const MENU: [(&str, &str); 11] = [
     ("qs", "Додати стікер-цитату до паку групи"),
     ("qd", "Прибрати стікер з паку групи"),
     ("leave_join_random", "Вийти з рандому або повернутися"),
+    (UNO, "Зіграти в УНО"),
     ("about", "Про бота та автора"),
 ];
+
+const UNO: &str = "uno";
 
 impl Command {
     /// Recognizes a command at the start of `text`, bare (`/tag_all`) or addressed
@@ -72,6 +77,7 @@ impl Command {
             "q" => Some(Self::Quote),
             "qs" => Some(Self::SaveQuote),
             "qd" => Some(Self::DropQuote),
+            UNO => Some(Self::Uno),
             "admin" => Some(Self::Admin),
             _ => None,
         }
@@ -79,16 +85,18 @@ impl Command {
 
     /// The menu of the owner's private chat with the bot: the panel, then
     /// what everyone has.
-    pub fn owner_menu() -> Vec<BotCommand> {
+    pub fn owner_menu(with_uno: bool) -> Vec<BotCommand> {
         let admin = BotCommand::builder()
             .command("admin")
             .description(texts::ADMIN_COMMAND)
             .build();
-        std::iter::once(admin).chain(Self::menu()).collect()
+        std::iter::once(admin).chain(Self::menu(with_uno)).collect()
     }
 
-    pub fn menu() -> Vec<BotCommand> {
+    /// What everyone has. `/uno` is there only when the game is set up.
+    pub fn menu(with_uno: bool) -> Vec<BotCommand> {
         MENU.iter()
+            .filter(|(command, _)| with_uno || *command != UNO)
             .map(|(command, description)| {
                 BotCommand::builder()
                     .command(*command)
@@ -101,6 +109,8 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    use frankenstein::types::BotCommand;
+
     use super::{Command, MENU};
 
     const BOT: &str = "multi_bot";
@@ -185,7 +195,7 @@ mod tests {
     fn the_panel_has_a_command_but_stays_out_of_the_menu() {
         assert_eq!(Command::parse("/admin", BOT), Some(Command::Admin));
         assert!(
-            Command::menu()
+            Command::menu(true)
                 .iter()
                 .all(|command| command.command != "admin")
         );
@@ -193,14 +203,23 @@ mod tests {
 
     #[test]
     fn the_owner_has_the_panel_in_their_menu() {
-        let owner_menu = Command::owner_menu();
+        let owner_menu = Command::owner_menu(true);
 
         assert_eq!(owner_menu[0].command, "admin");
-        assert_eq!(owner_menu[1..], Command::menu());
+        assert_eq!(owner_menu[1..], Command::menu(true));
         for entry in &owner_menu {
             let command = format!("/{}", entry.command);
             assert!(Command::parse(&command, BOT).is_some(), "{command}");
         }
+    }
+
+    #[test]
+    fn uno_is_in_the_menu_only_when_it_is_set_up() {
+        assert_eq!(Command::parse("/uno@multi_bot", BOT), Some(Command::Uno));
+        let has_uno = |menu: Vec<BotCommand>| menu.iter().any(|entry| entry.command == "uno");
+        assert!(has_uno(Command::menu(true)) && has_uno(Command::owner_menu(true)));
+        assert!(!has_uno(Command::menu(false)) && !has_uno(Command::owner_menu(false)));
+        assert_eq!(Command::menu(true).last().unwrap().command, "about");
     }
 
     #[test]

@@ -162,7 +162,12 @@ pub fn is_owner(app: &App, user_id: u64) -> bool {
 /// Whether a button under the bot's message in `chat_id` still works for the
 /// user: it does not in a chat that lost its access.
 pub async fn serves(app: &App, chat_id: i64, user_id: u64) -> Result<bool> {
-    if app.admin_id.is_none() || is_owner(app, user_id) {
+    Ok(is_owner(app, user_id) || serves_chat(app, chat_id).await?)
+}
+
+/// Whether the bot works in the chat: the owner allowed it, or there is no owner to ask.
+pub async fn serves_chat(app: &App, chat_id: i64) -> Result<bool> {
+    if app.admin_id.is_none() {
         return Ok(true);
     }
     let access = app.store.access(chat_id).await?;

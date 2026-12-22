@@ -13,8 +13,9 @@ use crate::downloader::Downloader;
 use crate::games;
 use crate::handlers::access::Press;
 use crate::handlers::admin_screens::Tap;
+use crate::handlers::uno::Uno;
 use crate::handlers::{
-    about, access, admin, convert, download, keyboard, music, quote, random, tag, talk,
+    about, access, admin, convert, download, keyboard, music, quote, random, tag, talk, uno,
 };
 use crate::llm::Llm;
 use crate::media_links;
@@ -42,6 +43,8 @@ pub struct App {
     pub admin_id: Option<u64>,
     /// Трохим, who talks in the groups. `None` when no model is configured for him.
     pub talk: Option<Talk>,
+    /// The game of UNO. `None` when no Mini App is configured for it.
+    pub uno: Option<Uno>,
     /// Users who ran `/set_tag_msg` in a group and now owe the bot a private
     /// message with the new content: user id → group chat id.
     pending_tag_setups: Mutex<HashMap<u64, i64>>,
@@ -92,6 +95,7 @@ impl App {
             catalog,
             admin_id: None,
             talk: None,
+            uno: None,
             pending_tag_setups: Mutex::default(),
             songs_loading: Mutex::default(),
         }
@@ -111,6 +115,13 @@ impl App {
             llm,
             memory: Memory::default(),
         });
+        self
+    }
+
+    /// Puts the game of UNO in the bot; without one `/uno` is no command.
+    #[must_use]
+    pub fn playing_uno(mut self, uno: Option<Uno>) -> Self {
+        self.uno = uno;
         self
     }
 
@@ -209,6 +220,10 @@ impl App {
                 admin::open(self, message).await
             }
             Some(Command::Start | Command::Admin) => Ok(()),
+            Some(Command::Uno) => match &self.uno {
+                Some(uno) => uno::command(self, uno, message).await,
+                None => self.route_plain(message).await,
+            },
             None => self.route_plain(message).await,
         }
     }

@@ -1,8 +1,10 @@
 //! Settings read from the environment (and from `.env`, loaded in `main`).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use uno_link::{BOT_ADDRESS, WEB_ADDRESS, check_secret, loopback};
 
 use crate::llm;
 
@@ -29,6 +31,21 @@ pub struct Config {
     pub admin_id: Option<u64>,
     /// `None` when `LLM_API_KEY` is absent: Трохим then does not exist.
     pub llm: Option<LlmConfig>,
+    /// `None` when `UNO_APP` is absent: there is no game then.
+    pub uno: Option<UnoConfig>,
+}
+
+/// The UNO game: a Mini App served by the `ultra-uno` program next to the bot.
+#[derive(Debug)]
+pub struct UnoConfig {
+    /// The short name the Mini App was given when it was made.
+    pub app: String,
+    /// What the bot and the web server know each other by.
+    pub secret: String,
+    /// Where the bot listens for the web server.
+    pub bot_address: SocketAddr,
+    /// Where the web server is.
+    pub web_address: SocketAddr,
 }
 
 /// The model that speaks for Трохим and how to reach it.
@@ -89,6 +106,8 @@ impl Config {
             ),
         });
 
+        let uno = get("UNO_APP").map(|app| uno(app.trim(), get)).transpose()?;
+
         Ok(Self {
             bot_token,
             bot_api_url: get("BOT_API_URL").map(|url| url.trim().trim_end_matches('/').to_owned()),
@@ -102,8 +121,35 @@ impl Config {
             music_proxy: get("MUSIC_PROXY").map(|proxy| proxy.trim().to_owned()),
             admin_id,
             llm,
+            uno,
         })
     }
+}
+
+fn uno(app: &str, get: impl Fn(&str) -> Option<String>) -> Result<UnoConfig> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !app.chars().all(is_name) {
+        bail!("UNO_APP must be the short name of the Mini App, not a link to it");
+    }
+    let secret = get("UNO_SECRET")
+        .context("UNO_SECRET is missing: the bot and ultra-uno must have the same one")?
+        .trim()
+        .to_owned();
+    check_secret(&secret)
+        .map_err(|error| anyhow!(error))
+        .context("UNO_SECRET is wrong")?;
+    let address = |key: &str, otherwise: &str| {
+        let address = get(key).unwrap_or_else(|| otherwise.to_owned());
+        loopback(&address)
+            .map_err(|error| anyhow!(error))
+            .with_context(|| format!("{key} is wrong"))
+    };
+    Ok(UnoConfig {
+        app: app.to_owned(),
+        secret,
+        bot_address: address("UNO_BOT_ADDR", BOT_ADDRESS)?,
+        web_address: address("UNO_WEB_ADDR", WEB_ADDRESS)?,
+    })
 }
 
 /// The numeric bot id that prefixes every bot token (`<id>:<secret>`).
@@ -229,6 +275,50 @@ mod tests {
         let llm = config.llm.unwrap();
         assert_eq!(llm.model, "claude-opus-5-5");
         assert_eq!(llm.api_url, "http://127.0.0.1:9000");
+    }
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn without_an_app_there_is_no_uno() {
+        assert!(config(&[("BOT_TOKEN", "1:a")]).unwrap().uno.is_none());
+        // The web server reads the same file: its settings alone start nothing here.
+        let config = config(&[("BOT_TOKEN", "1:a"), ("UNO_SECRET", SECRET)]).unwrap();
+        assert!(config.uno.is_none());
+    }
+
+    #[test]
+    fn uno_needs_an_app_and_a_secret() {
+        let config = config(&[
+            ("BOT_TOKEN", "1:a"),
+            ("UNO_APP", " uno "),
+            ("UNO_SECRET", SECRET),
+            ("UNO_BOT_ADDR", "127.0.0.1:1"),
+        ])
+        .unwrap();
+        let uno = config.uno.unwrap();
+        assert_eq!((uno.app.as_str(), uno.secret.as_str()), ("uno", SECRET));
+        assert_eq!(uno.bot_address.to_string(), "127.0.0.1:1");
+        assert_eq!(uno.web_address.to_string(), "127.0.0.1:7200");
+    }
+
+    #[test]
+    fn broken_uno_settings_are_named() {
+        let error = |vars: &[(&str, &str)]| {
+            let vars = [&[("BOT_TOKEN", "1:a")], vars].concat();
+            format!("{:#}", config(&vars).err().unwrap())
+        };
+        assert!(error(&[("UNO_APP", "uno")]).contains("UNO_SECRET"));
+        let short = error(&[("UNO_APP", "uno"), ("UNO_SECRET", "short")]);
+        assert!(short.contains("UNO_SECRET"), "{short}");
+        let link = error(&[("UNO_APP", "t.me/bot/uno"), ("UNO_SECRET", SECRET)]);
+        assert!(link.contains("UNO_APP"), "{link}");
+        let open = error(&[
+            ("UNO_APP", "uno"),
+            ("UNO_SECRET", SECRET),
+            ("UNO_BOT_ADDR", "0.0.0.0:1"),
+        ]);
+        assert!(open.contains("UNO_BOT_ADDR"), "{open}");
     }
 
     #[test]

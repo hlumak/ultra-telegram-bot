@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use libsql::{Builder, Connection, Row, params};
+use uno_link::Stage;
 
 use crate::tag_message::TagMessage;
 
@@ -33,6 +34,16 @@ const SCHEMA: &str = "
         title      TEXT    NOT NULL DEFAULT '',
         status     TEXT    NOT NULL,
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE TABLE IF NOT EXISTS uno_tables (
+        chat_id    INTEGER PRIMARY KEY,
+        code       TEXT    NOT NULL UNIQUE,
+        thread_id  INTEGER,
+        message_id INTEGER,
+        host_id    INTEGER,
+        round      INTEGER NOT NULL,
+        stage      TEXT,
+        heard_at   INTEGER NOT NULL
     );
 ";
 
@@ -99,6 +110,27 @@ pub struct Pack {
     pub name: String,
     /// Telegram wants every pack to belong to a person: here, to whoever saved the first sticker.
     pub owner_id: u64,
+}
+
+/// The newest UNO table of a group; the ones before it are forgotten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnoTable {
+    pub chat_id: i64,
+    /// What stands in the link that opens it.
+    pub code: String,
+    /// The topic of a forum the table was asked for in.
+    pub thread_id: Option<i32>,
+    /// The message about it; `None` when the round has none yet.
+    pub message_id: Option<i32>,
+    /// Who asked for it; `None` for an anonymous admin.
+    pub host_id: Option<u64>,
+    /// The last round the web server told about, 0 before the first.
+    pub round: u32,
+    /// How it stands; `None` until the web server tells.
+    pub stage: Option<Stage>,
+    /// When the web server last told about it, or when it was asked for, in
+    /// seconds since 1970.
+    pub heard_at: i64,
 }
 
 #[derive(Clone)]
@@ -374,6 +406,109 @@ impl Store {
     }
 }
 
+/// The UNO tables, one for a group.
+impl Store {
+    pub async fn uno_table(&self, chat_id: i64) -> Result<Option<UnoTable>> {
+        self.find_uno_table("chat_id = ?1", chat_id).await
+    }
+
+    pub async fn uno_table_by_code(&self, code: &str) -> Result<Option<UnoTable>> {
+        self.find_uno_table("code = ?1", code).await
+    }
+
+    /// Makes `table` the table of its group, in place of the one before.
+    pub async fn set_uno_table(&self, table: &UnoTable) -> Result<()> {
+        let host_id = (table.host_id.map(i64::try_from).transpose())
+            .context("the host's id is out of range")?;
+        let stage = (table.stage.as_ref().map(serde_json::to_string)).transpose()?;
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO uno_tables
+                 (chat_id, code, thread_id, message_id, host_id, round, stage, heard_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    table.chat_id,
+                    table.code.as_str(),
+                    table.thread_id,
+                    table.message_id,
+                    host_id,
+                    table.round,
+                    stage,
+                    table.heard_at
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records what the web server told about the table with this code. A
+    /// round after the first has no message until it gets one of its own.
+    pub async fn hear_of_uno_table(
+        &self,
+        code: &str,
+        round: u32,
+        stage: &Stage,
+        heard_at: i64,
+    ) -> Result<()> {
+        let stage = serde_json::to_string(stage)?;
+        self.connection
+            .execute(
+                "UPDATE uno_tables SET
+                     message_id = CASE WHEN round BETWEEN 1 AND ?2 - 1 THEN NULL ELSE message_id END,
+                     round = ?2, stage = ?3, heard_at = ?4
+                 WHERE code = ?1",
+                params![code, round, stage, heard_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records which message, in which topic, is about the table with this code.
+    pub async fn set_uno_message(
+        &self,
+        code: &str,
+        thread_id: Option<i32>,
+        message_id: i32,
+    ) -> Result<()> {
+        self.connection
+            .execute(
+                "UPDATE uno_tables SET thread_id = ?2, message_id = ?3 WHERE code = ?1",
+                params![code, thread_id, message_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn find_uno_table(
+        &self,
+        condition: &str,
+        value: impl Into<libsql::Value>,
+    ) -> Result<Option<UnoTable>> {
+        let query = format!(
+            "SELECT chat_id, code, thread_id, message_id, host_id, round, stage, heard_at
+             FROM uno_tables WHERE {condition}"
+        );
+        let mut rows = self.connection.query(&query, [value.into()]).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let host_id: Option<i64> = row.get(4)?;
+        let stage: Option<String> = row.get(6)?;
+        Ok(Some(UnoTable {
+            chat_id: row.get(0)?,
+            code: row.get(1)?,
+            thread_id: row.get(2)?,
+            message_id: row.get(3)?,
+            host_id: (host_id.map(u64::try_from).transpose())
+                .context("the stored host of an UNO table is unreadable")?,
+            round: row.get(5)?,
+            stage: (stage.as_deref().map(serde_json::from_str).transpose())
+                .context("the stored state of an UNO table is unreadable")?,
+            heard_at: row.get(7)?,
+        }))
+    }
+}
+
 fn read_access(row: &Row) -> Result<Access> {
     let status: String = row.get(2)?;
     Ok(Access {
@@ -386,7 +521,9 @@ fn read_access(row: &Row) -> Result<Access> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pack, Status, Store};
+    use uno_link::Stage;
+
+    use super::{Pack, Status, Store, UnoTable};
     use crate::tag_message::{MediaKind, TagMessage};
 
     fn text(text: &str) -> TagMessage {
@@ -623,6 +760,72 @@ mod tests {
         drop(reopened);
         let again = Store::open(&path).await.unwrap();
         assert_eq!(again.access(-100).await.unwrap(), None);
+    }
+
+    fn uno_table(chat_id: i64, code: &str) -> UnoTable {
+        UnoTable {
+            chat_id,
+            code: code.to_owned(),
+            thread_id: Some(3),
+            message_id: Some(9),
+            host_id: Some(5),
+            round: 0,
+            stage: None,
+            heard_at: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_group_has_one_uno_table_the_newest() {
+        let store = Store::open(":memory:").await.unwrap();
+        assert_eq!(store.uno_table(-1).await.unwrap(), None);
+        let first = uno_table(-1, "first");
+        let other = UnoTable {
+            thread_id: None,
+            message_id: None,
+            host_id: None,
+            ..uno_table(-2, "other")
+        };
+        store.set_uno_table(&first).await.unwrap();
+        store.set_uno_table(&other).await.unwrap();
+        assert_eq!(store.uno_table(-1).await.unwrap().as_ref(), Some(&first));
+        assert_eq!(store.uno_table_by_code("other").await.unwrap(), Some(other));
+
+        let second = uno_table(-1, "second");
+        store.set_uno_table(&second).await.unwrap();
+        assert_eq!(store.uno_table(-1).await.unwrap(), Some(second));
+        assert_eq!(store.uno_table_by_code("first").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn what_is_told_of_an_uno_table_leaves_its_message_alone() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.set_uno_table(&uno_table(-1, "code")).await.unwrap();
+        let stage = Stage::Waiting {
+            players: vec!["Оля".to_owned()],
+        };
+        store.set_uno_message("code", Some(4), 10).await.unwrap();
+        store
+            .hear_of_uno_table("code", 2, &stage, 200)
+            .await
+            .unwrap();
+        let told = UnoTable {
+            thread_id: Some(4),
+            message_id: Some(10),
+            round: 2,
+            stage: Some(stage),
+            heard_at: 200,
+            ..uno_table(-1, "code")
+        };
+        assert_eq!(store.uno_table(-1).await.unwrap(), Some(told));
+
+        let told = |round| store.hear_of_uno_table("code", round, &Stage::Closed, 300);
+        told(2).await.unwrap();
+        let table = store.uno_table(-1).await.unwrap().unwrap();
+        assert_eq!((table.message_id, table.round), (Some(10), 2));
+        told(3).await.unwrap();
+        let table = store.uno_table(-1).await.unwrap().unwrap();
+        assert_eq!((table.message_id, table.round), (None, 3));
     }
 
     #[tokio::test]

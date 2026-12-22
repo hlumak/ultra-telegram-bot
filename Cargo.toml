@@ -18,32 +18,34 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 dotenvy = "0.15.7"
 fastrand = "2.5"
 frankenstein = { version = "0.54", features = ["client-reqwest"] }
+getrandom = "0.4.4"
 grammers-client = "0.12"
 grammers-session = { version = "0.12", features = ["sqlite-storage"] }
+hmac = "0.13.0"
 image-webp = "0.2"
 jiff = "0.2"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 reqwest = { version = "0.13", features = ["multipart", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "rt", "signal", "sync", "time"] }
-tokio-util = { version = "0.7.20", features = ["io"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicode-script = "0.5.9"
+uno-link = { path = "uno-link" }
 url = "2.5.9"
 yt-dlp = "2.11"
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
-
-[dev-dependencies]
-tokio = { version = "1.54.1", features = ["net"] }
 
 [lints]
 workspace = true

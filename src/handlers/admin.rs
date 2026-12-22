@@ -36,13 +36,13 @@ pub async fn open(app: &App, message: &Message) -> Result<()> {
 /// Puts `/admin` into the `/` menu of the owner's private chat with the
 /// bot, and of that chat only. It cannot be done for an owner who never
 /// started the bot, which is no reason not to run.
-pub async fn list_command(bot: &Bot, admin_id: u64) {
+pub async fn list_command(bot: &Bot, admin_id: u64, with_uno: bool) {
     let Ok(chat_id) = i64::try_from(admin_id) else {
         return;
     };
     let scope = BotCommandScopeChat::builder().chat_id(chat_id).build();
     let params = SetMyCommandsParams::builder()
-        .commands(Command::owner_menu())
+        .commands(Command::owner_menu(with_uno))
         .scope(BotCommandScope::Chat(scope))
         .build();
     if let Err(error) = bot.set_my_commands(&params).await {
@@ -670,7 +670,7 @@ mod tests {
         let rates = serve(vec![]).await;
         let (app, _dir) = app_with_admin(&telegram, &rates).await;
 
-        super::list_command(&app.bot, ADMIN).await;
+        super::list_command(&app.bot, ADMIN, false).await;
 
         let requests = telegram.requests();
         assert_eq!(requests.len(), 1);
@@ -692,7 +692,7 @@ mod tests {
         let rates = serve(vec![]).await;
         let (app, _dir) = app_with_admin(&telegram, &rates).await;
 
-        super::list_command(&app.bot, ADMIN).await;
+        super::list_command(&app.bot, ADMIN, false).await;
 
         assert_eq!(telegram.requests().len(), 1);
     }

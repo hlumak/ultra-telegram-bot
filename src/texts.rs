@@ -25,10 +25,18 @@ pub const ABOUT: &str = "🛠 <b>Бот-мультитул для груп</b>\n
 const ABOUT_TALK: &str = "💬 Трохим — покличте його на ім'я або дайте відповідь на його \
 повідомлення, і він скаже, що думає.";
 
-/// `ABOUT` with the line about Трохим before the author's.
-pub fn about_with_talk() -> String {
+/// HTML. A line of `ABOUT` for a bot that has the game of UNO in it.
+const ABOUT_UNO: &str = "🃏 /uno — зіграти в УНО всією групою";
+
+/// `ABOUT`, with the lines about what only some bots have before the author's.
+pub fn about(with_talk: bool, with_uno: bool) -> String {
     const AUTHOR: &str = "\n\nАвтор:";
-    ABOUT.replacen(AUTHOR, &format!("\n\n{ABOUT_TALK}{AUTHOR}"), 1)
+    [(with_uno, ABOUT_UNO), (with_talk, ABOUT_TALK)]
+        .into_iter()
+        .filter(|(there, _)| *there)
+        .fold(ABOUT.to_owned(), |about, (_, line)| {
+            about.replacen(AUTHOR, &format!("\n\n{line}{AUTHOR}"), 1)
+        })
 }
 
 pub const KEYBOARD_REMOVED: &str = "⌨️ Клавіатуру прибрано";
@@ -122,6 +130,32 @@ pub const DROPPED: &str = "Стікер прибрано з паку.";
 pub const DROP_FAILED: &str = "Не вдалося прибрати стікер з паку.";
 pub const PACK_TITLE: &str = "цитати";
 pub const PACK_TITLE_ALONE: &str = "Цитати";
+
+pub const UNO_UNAVAILABLE: &str = "УНО зараз недоступне. Спробуйте трохи пізніше.";
+/// HTML.
+pub const UNO_TITLE: &str = "🃏 <b>УНО</b>";
+pub const UNO_NOBODY_YET: &str = "За столом поки нікого. Приєднуйтесь!";
+pub const UNO_GATHERING: &str = "Збираємо гравців:";
+pub const UNO_PLAYING: &str = "Гра триває:";
+pub const UNO_FINISHED: &str = "Гру завершено:";
+pub const UNO_OVER: &str = "Гру завершено.";
+pub const UNO_NOBODY_STARTED: &str = "Гру так і не почали.";
+/// Follows the name of a player who left before the end.
+pub const UNO_LEFT: &str = "поза грою";
+pub const UNO_JOIN_BUTTON: &str = "🃏 Приєднатися";
+pub const UNO_OPEN_BUTTON: &str = "🃏 Відкрити гру";
+pub const UNO_AGAIN_BUTTON: &str = "🔁 Зіграти ще";
+
+/// "3 карти".
+pub fn cards(count: u32) -> String {
+    let word = match (count % 10, count % 100) {
+        (_, 11..=14) => "карт",
+        (1, _) => "карта",
+        (2..=4, _) => "карти",
+        _ => "карт",
+    };
+    format!("{count} {word}")
+}
 
 pub const ACCESS_BY_APPROVAL: &str = "Бот працює лише з дозволу власника. \
 Я передав йому ваш запит і напишу, щойно він відповість.";

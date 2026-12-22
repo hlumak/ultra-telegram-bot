@@ -12,3 +12,4 @@ pub mod quote;
 pub mod random;
 pub mod tag;
 pub mod talk;
+pub mod uno;

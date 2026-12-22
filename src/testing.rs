@@ -2,6 +2,7 @@
 //! and for the rates service, and a bot wired to it.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use frankenstein::types::Message;
 use serde_json::Value;
@@ -10,6 +11,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::app::App;
+use crate::config::UnoConfig;
+use crate::handlers::uno::Uno;
 use crate::llm::Llm;
 use crate::rates::Rates;
 use crate::store::Store;
@@ -67,6 +70,23 @@ pub async fn app_that_talks(telegram: &Server, rates: &Server, llm: &Server) -> 
         "claude-haiku-5-5".to_owned(),
     );
     (app.talking_through(Some(llm)), dir)
+}
+
+/// What the bot of `app_with_uno` and its web server know each other by.
+pub const UNO_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+/// The bot of `app` with the game of UNO in it, served by the web server
+/// `web`. It is quicker to change a message than the real one.
+pub async fn app_with_uno(telegram: &Server, web: &Server) -> (Arc<App>, TempDir) {
+    let (app, dir) = app(telegram, web).await;
+    let config = UnoConfig {
+        app: "uno".to_owned(),
+        secret: UNO_SECRET.to_owned(),
+        bot_address: "127.0.0.1:0".parse().unwrap(),
+        web_address: web.url["http://".len()..].parse().unwrap(),
+    };
+    let uno = Uno::new(&config, "1:test").hurried(Duration::from_millis(100));
+    (Arc::new(app.playing_uno(Some(uno))), dir)
 }
 
 async fn app_owned_by(admin: Option<u64>, telegram: &Server, rates: &Server) -> (App, TempDir) {
