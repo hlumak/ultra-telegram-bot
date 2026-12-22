@@ -3636,7 +3636,10 @@ name = "uno"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "getrandom 0.4.4",
  "serde",
+ "serde_json",
+ "tokio",
  "uno-link",
 ]
 
