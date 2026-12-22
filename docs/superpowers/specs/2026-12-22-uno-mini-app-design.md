@@ -30,7 +30,7 @@ builder's reading; the owner has not corrected it.)
 ## Non-goals
 
 - Computer opponents, scores across games, a leaderboard, house rules beyond
-  the two choices below, chat inside the game, sounds, private messages about whose turn it is.
+  the two choices below, sounds, private messages about whose turn it is.
 - Playing outside a group, or with people from different groups.
 
 ## Anti-goals
@@ -179,8 +179,11 @@ two Skip, two Reverse and two Draw Two; four Wild and four Wild Draw Four.
   at once. When somebody leaves instead, nobody has to take them any more.
 - **УНО!** Whoever is about to play their second-to-last card, or just has,
   presses "УНО!". If they have not, then 2 seconds after the card everybody
-  else gets a "Спіймати!" button; the first to press it makes them draw two.
-  It is over once the next player has moved.
+  else who plays gets a "Спіймати!" button; the first to press it makes them
+  draw two. It stays while the others move, until whoever forgot says "УНО!"
+  after all, makes their own next move, or has to take cards: when it ended
+  with the next player's move, a quick table never saw it. Several may have
+  forgotten at once; the button names whoever forgot first.
 - The deck runs out: the played cards except the top one are shuffled into a new
   one. Nothing left to draw means drawing nothing.
 - The first without cards wins. Then the game ends and the others are placed by
@@ -218,6 +221,24 @@ The bot sees a higher round in `/table` and posts a new message, leaving the
 result in the old one. A finished table can be played again for an hour, then
 it closes. `/uno` during that hour starts a new table, and whoever is still
 looking at the old result is told that the group has a new game.
+
+### The history and the chat
+
+The players asked for both after they could not follow why a chosen colour was
+gone, and wanted to talk over the game "as on a stream".
+
+**The history** is everything that happened in the game, for everybody at the
+table: who played which card and what colour they chose, who drew how many cards,
+never which. A page asks for it when somebody opens it, so it does not burden
+every move. It is saved with the table, stays through the result and the next
+lobby, and begins anew with the next game. After 600 entries the oldest go.
+
+**The chat** is for players and watchers alike, before, during and after a game.
+A line is plain text of up to 200 characters; a person may say 5 in 10 seconds.
+Whoever comes in finds the last 50. It is kept in memory only: it is not written
+to disk or to the log, the bot and the group do not hear of it, and it goes with
+the table or with a restart of the server. A line of chat is not a move, so it
+neither saves the game nor keeps a table open longer.
 
 ### The page
 

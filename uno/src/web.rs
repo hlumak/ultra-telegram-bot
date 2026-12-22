@@ -23,8 +23,8 @@ use uno_link::{EnterAnswer, EnterRequest, HEALTH, Refusal, is_code};
 
 use crate::bot::Bot;
 use crate::files::Files;
-use crate::room::{Pass, Room, Seen, ToPage};
-use crate::table::{Action, Table};
+use crate::room::{Asked, Pass, Room, Seen, ToPage};
+use crate::table::Table;
 
 const CONNECTIONS: usize = 500;
 /// The first message carries what Telegram says about the person.
@@ -341,8 +341,8 @@ async fn talk(room: &Room, mut seen: Seen, out: &mut Out, from_page: &mut In) {
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => return,
                 };
-                let Ok(action) = serde_json::from_str::<Action>(&text) else { return };
-                room.act(seen.page, action).await;
+                let Ok(asked) = serde_json::from_str::<Asked>(&text) else { return };
+                room.ask(seen.page, asked).await;
             }
             _ = ping.tick() => {
                 if heard_at.elapsed() > SILENCE || !send(out, Message::Ping(Vec::new().into())).await {

@@ -5,7 +5,7 @@
 //! calls [`Table::tick`] when [`Table::wake_at`] comes, and shows everybody
 //! their [`View`] after a change.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::Duration;
 
 use fastrand::Rng;
@@ -26,6 +26,8 @@ pub const SEAT_KEPT: Duration = Duration::from_secs(30);
 pub const LOBBY_OPEN: Duration = Duration::from_mins(30);
 /// How long a finished table can be played again.
 pub const RESULT_KEPT: Duration = Duration::from_hours(1);
+/// How many events of a game are kept: more than nearly any game has.
+const HISTORY_KEPT: usize = 600;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Table {
@@ -47,6 +49,9 @@ pub struct Table {
     places: Vec<Placed>,
     /// How many times something has happened.
     moment: u64,
+    /// What has happened in the last game, or in the one that is on.
+    #[serde(default)]
+    history: VecDeque<Event>,
 
     /// What happened last.
     #[serde(skip)]
@@ -60,12 +65,9 @@ pub struct Table {
     /// When the turn, the lobby or the result ends.
     #[serde(skip)]
     ends_at: Option<Instant>,
-    /// When whoever forgot "УНО!" may be caught.
+    /// Until when those who have just forgotten "УНО!" cannot be caught yet.
     #[serde(skip)]
-    catch_at: Option<Instant>,
-    /// Whether that moment has come.
-    #[serde(skip)]
-    catchable: bool,
+    head_starts: HashMap<u64, Instant>,
     #[serde(skip, default = "random")]
     rng: Rng,
 }
@@ -83,6 +85,26 @@ enum Stage {
     Waiting { seats: Vec<u64> },
     Playing { game: Game },
     Finished,
+}
+
+/// What has happened in a game, the oldest first.
+#[derive(Debug, Serialize)]
+pub struct History {
+    round: u32,
+    entries: Vec<Entry>,
+}
+
+/// An event with its card face up: a page knows no card by its number.
+#[derive(Debug, Serialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+enum Entry {
+    Played {
+        player: u64,
+        card: Shown,
+        color: Color,
+    },
+    #[serde(untagged)]
+    Other(Event),
 }
 
 /// How a player ended the last game.
@@ -141,6 +163,8 @@ pub enum Refused {
     Late,
     /// Whoever forgot "УНО!" still has a moment to remember it.
     TooSoon,
+    /// The person says too much at once.
+    TooFast,
     #[serde(untagged)]
     Rules(rules::Refused),
 }
@@ -210,7 +234,7 @@ struct Play {
     /// The card just drawn, when the person decides whether to play it.
     drawn: Option<Card>,
     may_call: bool,
-    /// Whom the person may catch without "УНО!".
+    /// Whom the person may catch without "УНО!": who forgot first, if several did.
     catch: Option<u64>,
 }
 
@@ -272,12 +296,12 @@ impl Table {
             step: 0,
             places: Vec::new(),
             moment: 0,
+            history: VecDeque::new(),
             events: Vec::new(),
             here: HashMap::new(),
             away: HashMap::new(),
             ends_at: Some(now + LOBBY_OPEN),
-            catch_at: None,
-            catchable: false,
+            head_starts: HashMap::new(),
             rng: random(),
         }
     }
@@ -292,7 +316,8 @@ impl Table {
                 LOBBY_OPEN
             }
             Stage::Playing { game } => {
-                self.catch_at = game.exposed().map(|_| now + HEAD_START);
+                let forgot = game.forgot().iter();
+                self.head_starts = forgot.map(|id| (*id, now + HEAD_START)).collect();
                 TURN
             }
             Stage::Finished => RESULT_KEPT,
@@ -378,11 +403,7 @@ impl Table {
             Action::Pass { step } => self.move_in_step(id, step, Move::Pass, now),
             Action::Uno => self.make(id, Move::Uno, now),
             Action::Catch { player } => {
-                let forgot = match &self.stage {
-                    Stage::Playing { game } => game.exposed() == Some(player),
-                    _ => false,
-                };
-                if forgot && self.catch_at.is_some_and(|at| now < at) {
+                if self.head_starts.get(&player).is_some_and(|at| now < *at) {
                     return Err(Refused::TooSoon);
                 }
                 self.make(id, Move::Catch { player }, now)
@@ -403,10 +424,9 @@ impl Table {
             away.retain(|_, since| now < *since + SEAT_KEPT);
             changed |= seats.len() != before;
         }
-        if !self.catchable && self.catch_at.is_some_and(|at| now >= at) {
-            self.catchable = true;
-            changed = true;
-        }
+        let before = self.head_starts.len();
+        self.head_starts.retain(|_, at| now < *at);
+        changed |= self.head_starts.len() != before;
         if self.ends_at.is_some_and(|at| now >= at) {
             changed = true;
             if let Stage::Playing { game } = &mut self.stage {
@@ -426,8 +446,8 @@ impl Table {
             return None;
         }
         let seats = self.away.values().map(|since| *since + SEAT_KEPT);
-        let catch = self.catch_at.filter(|_| !self.catchable);
-        seats.chain(catch).chain(self.ends_at).min()
+        let catches = self.head_starts.values().copied();
+        seats.chain(catches).chain(self.ends_at).min()
     }
 
     /// What the person `id` may see.
@@ -467,6 +487,16 @@ impl Table {
         }
     }
 
+    /// What has happened in the game that is on, or in the last one. All of it
+    /// was seen by everybody when it did.
+    #[must_use]
+    pub fn history(&self) -> History {
+        History {
+            round: self.round,
+            entries: self.history.iter().copied().map(Entry::from).collect(),
+        }
+    }
+
     /// How the table stands, for the message in the group.
     #[must_use]
     pub fn report(&self) -> TableReport {
@@ -497,7 +527,8 @@ impl Table {
         }
     }
 
-    fn name(&self, id: u64) -> String {
+    #[must_use]
+    pub fn name(&self, id: u64) -> String {
         (self.people.get(&id)).map_or_else(String::new, |person| person.name.clone())
     }
 
@@ -563,6 +594,7 @@ impl Table {
         let game = Game::deal(seats, self.rules, &mut self.rng);
         self.stage = Stage::Playing { game };
         self.away.clear();
+        self.history.clear();
         self.after_move(Vec::new(), true, now);
         Ok(())
     }
@@ -612,6 +644,9 @@ impl Table {
     /// Sets the clocks after something happened in the game, and ends it
     /// when somebody has won.
     fn after_move(&mut self, events: Vec<Event>, turn_is_over: bool, now: Instant) {
+        self.history.extend(&events);
+        let too_many = self.history.len().saturating_sub(HISTORY_KEPT);
+        self.history.drain(..too_many);
         self.events = events;
         self.moment += 1;
         let Stage::Playing { game } = &self.stage else {
@@ -620,12 +655,16 @@ impl Table {
         if turn_is_over {
             self.step += 1;
             self.ends_at = Some(now + TURN);
-            // Whoever forgot "УНО!" did so with the card that ended this turn.
-            self.catch_at = game.exposed().map(|_| now + HEAD_START);
-            self.catchable = false;
-        } else if game.exposed().is_none() {
-            self.catch_at = None;
-            self.catchable = false;
+        }
+        let forgot = game.forgot();
+        self.head_starts.retain(|id, _| forgot.contains(id));
+        for event in &self.events {
+            // One forgets "УНО!" with the card one plays.
+            if let Event::Played { player, .. } = event
+                && forgot.contains(player)
+            {
+                self.head_starts.insert(*player, now + HEAD_START);
+            }
         }
         if game.is_over() {
             self.places = (game.places().into_iter())
@@ -638,7 +677,7 @@ impl Table {
                 .collect();
             self.stage = Stage::Finished;
             self.ends_at = Some(now + RESULT_KEPT);
-            self.catch_at = None;
+            self.head_starts.clear();
         }
     }
 
@@ -679,7 +718,25 @@ impl Table {
                 .collect(),
             drawn: game.drawn().filter(|_| game.turn() == Some(id)),
             may_call: game.may_call(id),
-            catch: (game.exposed()).filter(|forgot| playing && self.catchable && *forgot != id),
+            catch: (game.forgot().iter().copied())
+                .find(|forgot| playing && *forgot != id && !self.head_starts.contains_key(forgot)),
+        }
+    }
+}
+
+impl From<Event> for Entry {
+    fn from(event: Event) -> Self {
+        match event {
+            Event::Played {
+                player,
+                card,
+                color,
+            } => Self::Played {
+                player,
+                card: Shown::from(card),
+                color,
+            },
+            other => Self::Other(other),
         }
     }
 }
@@ -712,7 +769,7 @@ mod tests {
 
     use super::{Action, Refused, Stage, Table};
     use crate::rules::staged::{game, is};
-    use crate::rules::{self, Game, Rules, Stack};
+    use crate::rules::{self, Event, Game, Rules, Stack};
 
     const ANN: u64 = 1;
     const BOB: u64 = 2;
@@ -1096,6 +1153,88 @@ mod tests {
         assert_eq!(table.game().players()[0].hand.len(), 3);
     }
 
+    #[test]
+    fn each_who_forgot_has_two_seconds_of_their_own() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2"], &["r3", "g3", "g4"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        let catch = |player| Action::Catch { player };
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table
+            .act(BOB, table.card(BOB, "r2"), now + secs(1))
+            .unwrap();
+        assert_eq!(table.wake_at(), Some(now + secs(2)), "Bob delays nothing");
+
+        let later = now + secs(2);
+        assert!(table.tick(later));
+        assert_eq!(table.seen(CAT, later)["catch"], ANN);
+        assert_eq!(table.seen(ANN, later)["catch"], Value::Null);
+        assert_eq!(table.act(CAT, catch(BOB), later), Err(Refused::TooSoon));
+        assert_eq!(table.wake_at(), Some(now + secs(3)));
+        // Cat's own move takes nothing from either.
+        table.act(CAT, table.card(CAT, "r3"), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], ANN);
+
+        let later = now + secs(3);
+        assert!(table.tick(later));
+        assert_eq!(table.wake_at(), Some(now + secs(62)), "the turn goes on");
+        assert_eq!(table.seen(CAT, later)["catch"], ANN, "who forgot first");
+        assert_eq!(table.seen(ANN, later)["catch"], BOB);
+        assert_eq!(table.seen(BOB, later)["catch"], ANN);
+        assert_eq!(table.seen(ANN, later)["may_call"], true);
+        table.act(CAT, catch(ANN), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], BOB);
+        table.act(ANN, catch(BOB), later).unwrap();
+        assert_eq!(table.seen(CAT, later)["catch"], Value::Null);
+        let nobody = Err(Refused::Rules(rules::Refused::NobodyToCatch));
+        assert_eq!(table.act(CAT, catch(BOB), later), nobody);
+    }
+
+    #[test]
+    fn whoever_does_not_play_catches_nobody() {
+        let now = Instant::now();
+        let hands: [&[&str]; 4] = [&["r1"], &["r2", "y2"], &["r3", "g3", "g4"], &["b1", "b2"]];
+        let staged = game(&hands, "r7", &[]).with(Stack::Twos, true);
+        let mut table = playing(staged, now);
+        table.enter(9, "Watcher".to_owned(), now);
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table.act(BOB, table.card(BOB, "r2"), now).unwrap();
+        let later = now + secs(2);
+        table.tick(later);
+        assert_eq!(table.seen(CAT, later)["catch"], BOB);
+        for id in [ANN, 9] {
+            assert_eq!(table.seen(id, later)["catch"], Value::Null);
+            assert_eq!(
+                table.act(id, Action::Catch { player: BOB }, later),
+                Err(Refused::Rules(rules::Refused::NotPlaying))
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_restart_all_who_forgot_have_a_moment_again() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r1", "b1"], &["r2", "y2"], &["y3", "g3", "g4"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        table.act(BOB, table.card(BOB, "r2"), now).unwrap();
+        table.tick(now + secs(2));
+
+        let written = serde_json::to_string(&table).unwrap();
+        let read: Table = serde_json::from_str(&written).unwrap();
+        let back = now + secs(500);
+        let mut read = read.restored(back);
+        assert_eq!(read.seen(CAT, back)["catch"], Value::Null);
+        for player in [ANN, BOB] {
+            let catch = Action::Catch { player };
+            assert_eq!(read.act(CAT, catch, back), Err(Refused::TooSoon));
+        }
+        assert_eq!(read.wake_at(), Some(back + secs(2)));
+        assert!(read.tick(back + secs(2)));
+        assert_eq!(read.seen(CAT, back + secs(2))["catch"], ANN);
+        assert_eq!(read.seen(ANN, back + secs(2))["catch"], BOB);
+    }
+
     /// The cards named anywhere in what somebody sees.
     fn cards_in(seen: &Value, found: &mut Vec<u64>) {
         match seen {
@@ -1149,6 +1288,101 @@ mod tests {
         }
         let text = table.seen(ANN, now).to_string();
         assert!(!text.contains(&table.people[&BOB].key), "a key got out");
+    }
+
+    impl Table {
+        fn told(&self) -> Value {
+            serde_json::to_value(self.history()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_history_tells_the_whole_game_and_no_secrets() {
+        let now = Instant::now();
+        let hands: [&[&str]; 3] = [&["r+2", "w4"], &["y1", "y2"], &["b1", "b2"]];
+        let mut table = playing(game(&hands, "r7", &["g9"]), now);
+        assert_eq!(table.told(), json!({"round": 1, "entries": []}));
+        let card = table.card(ANN, "r+2");
+        table.act(ANN, card, now).unwrap();
+        table
+            .act(CAT, Action::Draw { step: table.step }, now)
+            .unwrap();
+        table.act(ANN, Action::Leave, now).unwrap();
+        let entries = table.told()["entries"].clone();
+        let red = json!({"id": 23, "color": "red", "face": "draw2"});
+        assert_eq!(
+            entries,
+            json!([
+                {"what": "played", "player": ANN, "card": red, "color": "red"},
+                {"what": "drew", "player": BOB, "count": 2},
+                {"what": "skipped", "player": BOB},
+                {"what": "drew", "player": CAT, "count": 1},
+                {"what": "out", "player": ANN},
+            ])
+        );
+        // Asking changes nothing.
+        let before = (table.moment, table.step, table.wake_at());
+        let _ = table.history();
+        assert_eq!((table.moment, table.step, table.wake_at()), before);
+    }
+
+    #[test]
+    fn the_history_stays_until_the_next_game() {
+        let now = Instant::now();
+        let mut table = playing(game(&[&["r1"], &["y1"]], "r7", &[]), now);
+        assert_eq!(
+            Table::open("code".to_owned(), None, 1, now).told()["entries"],
+            json!([])
+        );
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        let count = |table: &Table| table.told()["entries"].as_array().unwrap().len();
+        assert_eq!(
+            (table.seen(ANN, now)["stage"].clone(), count(&table)),
+            (json!("finished"), 2)
+        );
+        table.act(BOB, Action::Sit, now).unwrap();
+        table.act(ANN, Action::Sit, now).unwrap();
+        assert_eq!(
+            (table.told()["round"].clone(), count(&table)),
+            (json!(2), 2)
+        );
+
+        let saved = serde_json::to_string(&table).unwrap();
+        let mut table: Table = serde_json::from_str(&saved).unwrap();
+        table = table.restored(now);
+        assert_eq!(count(&table), 2);
+        table.connected(ANN);
+        table.connected(BOB);
+        table.act(BOB, Action::Start, now).unwrap();
+        assert_eq!(count(&table), 0);
+    }
+
+    #[test]
+    fn a_table_saved_before_there_was_a_history_goes_on() {
+        let now = Instant::now();
+        let hands: [&[&str]; 2] = [&["r1", "b1"], &["y1", "y2"]];
+        let mut saved = serde_json::to_value(playing(game(&hands, "r7", &[]), now)).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("history").is_some());
+        let mut table: Table = serde_json::from_value(saved).unwrap();
+        table.act(ANN, table.card(ANN, "r1"), now).unwrap();
+        assert_eq!(table.told()["entries"][0]["what"], "played");
+    }
+
+    #[test]
+    fn a_very_long_game_forgets_its_beginning() {
+        let now = Instant::now();
+        let hands: [&[&str]; 2] = [&["r1", "b1"], &["y1", "y2"]];
+        let mut table = playing(game(&hands, "r7", &[]), now);
+        for count in 1..=700 {
+            table.after_move(vec![Event::Drew { player: ANN, count }], false, now);
+        }
+        let entries = table.told()["entries"].clone();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 600);
+        assert_eq!(
+            (&entries[0]["count"], &entries[599]["count"]),
+            (&json!(101), &json!(700))
+        );
     }
 
     #[test]
