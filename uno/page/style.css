@@ -245,6 +245,8 @@ main > section {
   /* Side by side on the lower edge, so that neither covers the other or the number of cards. */
   & .tags {
     position: absolute;
+    /* Over the players of the next row. */
+    z-index: 1;
     inset: auto -0.3rem -0.5rem;
     display: flex;
     justify-content: center;
