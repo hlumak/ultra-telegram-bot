@@ -3,7 +3,7 @@
 import { back, doily, face, svg } from './cards.js';
 import { connect } from './net.js';
 import {
-  COLORS, NOPE, NOTICE, NOT_CONNECTED, WILD4_WAITS, cardName, cards, colorName, news,
+  COLORS, MARK, NOPE, NOTICE, NOT_CONNECTED, WILD4_WAITS, cardName, cards, colorName, help, medal, news, owing,
 } from './text.js';
 
 const TURN_MS = 60_000;
@@ -102,11 +102,25 @@ const nameOf = (id) =>
 
 function showPlaces(list, places) {
   arrange(list, places.map(({ place, id, name, cards: left }) => {
-    const medal = { 1: '🥇', 2: '🥈', 3: '🥉' }[place] ?? `${place}.`;
     const how = left === 0 ? '' : left === null ? 'поза грою' : cards(left);
     const who = make('span', 'who', named(name), id === view.you ? ' (ви)' : '');
-    return make('li', '', make('b', '', medal), who, make('span', 'left', how));
+    return make('li', '', make('b', '', medal(place)), who, make('span', 'left', how));
   }));
+}
+
+function showRules() {
+  const { elements } = $('rules');
+  elements.stack.value = view.rules.stack;
+  elements.to_last.value = String(view.rules.to_last);
+  for (const choice of $('rules').children) choice.disabled = view.starter !== view.you;
+}
+
+const mark = (color) =>
+  svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svg('use', { href: `#mark-${color}` }));
+
+function showHelp() {
+  $('help-rules').replaceChildren(...help(view.rules).map((text) => make('li', '', text)));
+  $('help').showModal();
 }
 
 function showLobby() {
@@ -122,6 +136,7 @@ function showLobby() {
   else text.replaceChildren('Гру починає ', named(nameOf(view.starter)), '.');
   if (!view.seated && view.full) text.textContent = 'За столом уже десятеро. Ви зможете дивитися гру.';
 
+  showRules();
   $('start').hidden = !own;
   $('start').disabled = !view.may_start;
   $('sit').hidden = view.seated || view.full;
@@ -157,14 +172,14 @@ function showPlayers() {
     const chip = chips.get(player.id) ?? make('li');
     chips.set(player.id, chip);
     const turn = player.id === view.turn;
-    chip.className = player.out ? 'gone' : turn ? 'turn' : '';
+    chip.className = player.out ? 'gone' : player.place ? 'done' : turn ? 'turn' : '';
     if (turn) chip.setAttribute('aria-current', 'true');
     else chip.removeAttribute('aria-current');
     const name = make('span', 'name', player.id === view.you ? 'Ви' : named(player.name));
-    const count = make('span', 'count', String(player.out ? '–' : player.cards));
-    count.append(make('span', 'unseen', ' ', player.out ? 'поза грою' : 'карт у руці'));
+    const count = make('span', 'count', String(player.out ? '–' : player.place ? medal(player.place) : player.cards));
+    count.append(make('span', 'unseen', ' ', player.out ? 'поза грою' : player.place ? 'місце' : 'карт у руці'));
     chip.replaceChildren(name, count);
-    if (!player.here && !player.out) chip.append(make('span', 'afk', make('span', 'unseen', 'не на звʼязку')));
+    if (!player.here && !player.out && !player.place) chip.append(make('span', 'afk', make('span', 'unseen', 'не на звʼязку')));
     if (player.called && player.cards === 1) chip.append(make('span', 'said', 'УНО!'));
     return chip;
   }));
@@ -187,11 +202,15 @@ function showMiddle() {
   }
   const way = view.clockwise ? 'за годинниковою стрілкою' : 'проти годинникової стрілки';
   pile.setAttribute('aria-label',
-    `Зверху ${cardName(view.top)}. Колір: ${colorName(view.color)}. Хід іде ${way}.`);
+    `Зверху ${cardName(view.top)}. Колір: ${colorName(view.color)}. Хід іде ${way}.${
+      view.owed ? ` Хто не відповість, бере ${cards(view.owed)}.` : ''}`);
+  $('owed').hidden = !view.owed;
+  $('owed').textContent = `+${view.owed}`;
 
   const mayDraw = isOwnTurn() && view.drawn === null;
   $('deck').disabled = !mayDraw;
-  $('deck').classList.toggle('offered', mayDraw && !view.hand.some((card) => card.playable));
+  $('deck').classList.toggle('offered', mayDraw && (view.owed > 0 || !view.hand.some((card) => card.playable)));
+  $('deck-text').textContent = `Взяти ${view.owed ? cards(view.owed) : 'карту'}`;
 }
 
 const isOwnTurn = () => view.playing && view.turn === view.you;
@@ -277,10 +296,13 @@ function showPanel() {
   const own = isOwnTurn();
   const turn = $('turn');
   turn.classList.toggle('mine', own);
-  if (own) turn.textContent = 'Ваш хід';
-  else turn.replaceChildren(view.playing ? 'Ходить ' : 'Ви дивитеся. Ходить ', named(nameOf(view.turn)));
+  const place = view.players.find(({ id }) => id === view.you)?.place;
+  const role = place ? `${medal(place)} ваше місце. Ходить ` : view.playing ? 'Ходить ' : 'Ви дивитеся. Ходить ';
+  if (own) turn.textContent = view.owed ? `Вам +${view.owed}` : 'Ваш хід';
+  else turn.replaceChildren(role, named(nameOf(view.turn)));
 
   $('leave').hidden = !view.playing;
+  $('join').hidden = !view.may_join;
   $('uno').hidden = !view.may_call;
   $('catch').hidden = view.catch === null;
   if (view.catch !== null) $('catch').replaceChildren('Спіймати: ', named(nameOf(view.catch)));
@@ -298,11 +320,14 @@ function showClock() {
 setInterval(showClock, 250);
 
 function showNews() {
+  const worth = { draw2: 2, wild4: 4 }[view.top.face];
   const events = view.events.map((event) =>
-    event.what === 'played' ? { ...event, wild: event.card === view.top.id && view.top.color === null } : event);
-  const lines = news(events, view.you).slice(-2);
-  $('log').replaceChildren(...lines.map((parts) =>
-    make('p', '', ...parts.map((part) => (part.id === undefined ? part : named(nameOf(part.id)))))));
+    event.what === 'played' && event.card === view.top.id
+      ? { ...event, wild: view.top.color === null, passed: view.owed > worth ? view.owed : 0 } : event);
+  const lines = news(events, view.you);
+  if (isOwnTurn() && view.owed) lines.push({ own: true, parts: [owing(view)] });
+  $('log').replaceChildren(...lines.slice(-2).map(({ own, parts }) =>
+    make('p', own ? 'own' : '', ...parts.map((part) => (part.id === undefined ? part : named(nameOf(part.id)))))));
 }
 
 // --- Motion
@@ -356,6 +381,7 @@ function show(next) {
 
   view = next;
   if (before?.step !== next.step) movedIn = null;
+  if (before?.stage !== next.stage) $('help').close();
   guardClosing(next.stage === 'playing' && next.playing);
   if (next.stage !== 'playing') {
     held.clear();
@@ -379,7 +405,8 @@ function show(next) {
   showClock();
   if (news) showNews();
   if (news && goesOn) animate(played);
-  if (isOwnTurn() && !wasOwn) buzz('turn');
+  const done = news && next.events.some((event) => event.what === 'finished' && event.player === next.you);
+  if (done || (isOwnTurn() && !wasOwn)) buzz('turn');
   if (!isOwnTurn()) $('colors').close();
 }
 
@@ -390,6 +417,7 @@ function hear(message) {
       break;
     case 'nope':
       movedIn = null;
+      if (view?.stage === 'waiting') showRules();
       hint(NOPE[message.reason]);
       break;
     case 'wait':
@@ -408,8 +436,7 @@ function hear(message) {
 function over(kind) {
   guardClosing(false);
   $('offline').hidden = true;
-  $('colors').close();
-  $('leaving').close();
+  for (const dialog of ['colors', 'leaving', 'help']) $(dialog).close();
   notice(kind);
 }
 
@@ -440,7 +467,8 @@ function tap(id) {
   if (!isOwnTurn()) {
     hint(NOPE.not_your_turn);
   } else if (!card.playable) {
-    hint(view.drawn !== null ? NOPE.only_the_drawn_card : card.face === 'wild4' ? WILD4_WAITS : NOPE.does_not_fit);
+    hint(view.owed ? `${owing(view)}.` : view.drawn !== null ? NOPE.only_the_drawn_card
+      : card.face === 'wild4' ? WILD4_WAITS : NOPE.does_not_fit);
   } else if (card.color === null) {
     wild = id;
     actedAt = performance.now();
@@ -465,6 +493,7 @@ function listen() {
   on('notice-close', () => telegram.close());
   on('start', () => say({ type: 'start' }));
   on('sit', () => say({ type: 'sit' }));
+  on('join', () => say({ type: 'sit' }));
   on('again', () => say({ type: 'sit' }));
   on('stand', () => say({ type: 'leave' }));
   on('deck', () => move({ type: 'draw' }));
@@ -477,11 +506,17 @@ function listen() {
   });
 
   $('petals').append(...COLORS.map((color) => {
-    const button = make('button', `paper-${color}`,
-      svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svg('use', { href: `#mark-${color}` })), colorName(color));
+    const button = make('button', `paper-${color}`, mark(color), colorName(color));
     button.value = color;
     return button;
   }));
+  $('help-marks').append(...COLORS.map((color) =>
+    make('li', '', make('span', `paper-${color}`, mark(color)), `${MARK[color]}: ${colorName(color)}`)));
+  for (const button of document.querySelectorAll('[data-help]')) button.addEventListener('click', showHelp);
+  $('rules').addEventListener('change', () => {
+    const { stack, to_last: toLast } = $('rules').elements;
+    if (!say({ type: 'rules', stack: stack.value, to_last: toLast.value === 'true' })) showRules();
+  });
   // The dialog opens under a finger that may still be tapping.
   for (const [id, event] of [['petals', 'click'], ['colors', 'cancel']]) {
     $(id).addEventListener(event, (early) => isDoubleTap() && early.preventDefault());
@@ -496,6 +531,7 @@ function listen() {
   });
   dismissable($('colors'));
   dismissable($('leaving'));
+  dismissable($('help'));
   const resized = new ResizeObserver(() => {
     if (view?.stage !== 'playing') return;
     seatPlayers();

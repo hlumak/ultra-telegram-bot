@@ -38,6 +38,8 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   game opens in Telegram itself, as a Mini App
   - The official rules, with 7 cards each, a minute for a turn, and "УНО!" that
     others can catch you without
+  - Whoever starts the game chooses whether +2 and +4 may be passed on to the next
+    player, and whether to play to the first without cards or to the last with them
   - The message in the group shows who sits at the table and who won
   - Off unless `UNO_APP` is set
 - **Games of chance**, typed as ordinary messages (Russian spellings work too)
@@ -175,10 +177,11 @@ Telegram ── bot ◄── 127.0.0.1:7201 ── ultra-uno ◄── 127.0.0.
 ```
 
 `/uno` posts a message with a button. Whoever opens it takes a seat, the one who
-wrote the command starts the game, and people who come later watch. Only members
-of the group get in: the page sends what Telegram signed about the person, and
-the bot checks the signature and the membership. A game survives a restart of
-either program, and everyone sees only their own cards.
+wrote the command chooses the rules and starts the game. People who come later
+watch, or sit down while nobody has finished yet. Only members of the group get
+in: the page sends what Telegram signed about the person, and the bot checks the
+signature and the membership. A game survives a restart of either program, and
+everyone sees only their own cards.
 
 **To try it without Telegram**, start a stand-in for the bot and the server with
 the same secret, and open one of the printed links per browser tab:

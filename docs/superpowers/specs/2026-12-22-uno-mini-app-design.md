@@ -6,6 +6,12 @@ What the owner said: "Implement mini app in this bot, uno game", then "Make it
 like monorepo web server near the bot, maybe it could connect to each other
 locally?". Everything else here is the builder's proposal.
 
+Changed the same day, after the first games in a real group. The players asked
+to pass a Draw Two on, to play on after the first winner, for a seat for those
+who come late, for messages about the moves that one notices, and what the
+marks on the cards are for. They chose what the rules are set to at first. The
+details are the builder's.
+
 ## Intent
 
 People in the bot's groups play UNO with each other without leaving Telegram.
@@ -23,8 +29,8 @@ builder's reading; the owner has not corrected it.)
 
 ## Non-goals
 
-- Computer opponents, scores across games, a leaderboard, house rules, chat
-  inside the game, sounds, private messages about whose turn it is.
+- Computer opponents, scores across games, a leaderboard, house rules beyond
+  the two choices below, chat inside the game, sounds, private messages about whose turn it is.
 - Playing outside a group, or with people from different groups.
 
 ## Anti-goals
@@ -141,9 +147,18 @@ from 2 players; the eleventh is told that the table is full and may watch. Closi
 the page for more than 30 seconds gives up the seat. A table where nobody
 started a game for 30 minutes closes.
 
+Whoever may start the game also chooses its rules, and everybody sees them:
+
+- **Passing cards on**: no, a Draw Two only (at first), or a Draw Two and a
+  Wild Draw Four.
+- **Playing**: to the first without cards, or to the last with them (at first).
+
+The table keeps the choice for its next rounds. "Як граємо" tells the rules as
+they are chosen, and which mark is which colour.
+
 ### The rules
 
-The official ones, 108 cards: in each of four colours one 0, two each of 1 to 9,
+The official ones but for the two choices above, 108 cards: in each of four colours one 0, two each of 1 to 9,
 two Skip, two Reverse and two Draw Two; four Wild and four Wild Draw Four.
 
 - Random order of players, 7 cards each. The first card up is always a number:
@@ -156,23 +171,31 @@ two Skip, two Reverse and two Draw Two; four Wild and four Wild Draw Four.
   players it works as Skip), Wild (choose the colour).
 - Wild Draw Four only without a card of the current colour. The server enforces
   that, so there is no challenge.
-- Draw cards do not stack.
+- **Passing cards on**, where it was chosen: a Draw Two is answered with a Draw
+  Two of any colour, and the next player faces the sum. With both kinds chosen,
+  a Wild Draw Four answers either, also with a card of the current colour in
+  hand, and only another one answers it. Whoever has an answer plays it or takes
+  all the cards from the deck and misses the turn; whoever has none takes them
+  at once. When somebody leaves instead, nobody has to take them any more.
 - **УНО!** Whoever is about to play their second-to-last card, or just has,
   presses "УНО!". If they have not, then 2 seconds after the card everybody
   else gets a "Спіймати!" button; the first to press it makes them draw two.
   It is over once the next player has moved.
 - The deck runs out: the played cards except the top one are shuffled into a new
   one. Nothing left to draw means drawing nothing.
-- The first without cards wins and the game ends. A last card that makes
-  others draw still does. The others are placed by the cards they have left;
-  equal numbers share a place.
+- The first without cards wins. Then the game ends and the others are placed by
+  the cards they have left, equal numbers sharing a place; or, when it is
+  played to the last, whoever gets rid of their cards takes the next place and
+  watches, until one is left. A last card works as any other: it makes others
+  draw, and may be answered.
+- With two still playing, a Reverse is a Skip, however many began.
 
 ### Slow and missing players
 
-60 seconds for a turn. When they run out, the player draws a card and the turn
-passes (after drawing it only passes). Two in a row and they are out: their
-cards go under the deck. "Вийти" does the same at once. The last one left wins,
-so a game everyone walked away from ends by itself. A lost connection changes
+60 seconds for a turn. When they run out, the player draws a card, or all those
+due, and the turn passes (after drawing it only passes). Two in a row and they are out: their
+cards go under the deck. "Вийти" does the same at once. The last one left takes
+the best place still free, so a game everyone walked away from ends by itself. A lost connection changes
 nothing but a mark next to the name; the page reconnects and shows the state as
 it is. After a restart of the web server the current turn gets its 60 seconds
 anew, and the seats of a waiting table their 30.
@@ -180,7 +203,12 @@ anew, and the seats of a waiting table their 30.
 Somebody removed from the group during a game may finish that game.
 
 Whoever opens the link during a game they are not in watches it, without seeing
-any hand.
+any hand. "Сісти за стіл" gives them seven cards and the last turn of the round,
+while the game has had fewer than ten players, there are seven cards to deal, and
+nobody is done yet. Whoever left a game cannot come back into it.
+
+A game saved before there was a choice goes on by the rules it began with: no
+passing on, and to the first.
 
 ### After the game
 
@@ -208,6 +236,10 @@ in Ukrainian, in the tone of `src/texts.rs`.
 - Cards that can be played stand out, the rest are dimmed; a tap plays one. A
   Wild asks for the colour first.
 - Colours are told apart by a mark as well, not by colour alone.
+- What has just happened stands on strips of light paper above the hand; what
+  concerns the person themself is on yellow ones.
+- What is due stands on the pile as a number, and those who are done have their
+  medal instead of the number of cards.
 - Motion for a card played, drawn or dealt; none with `prefers-reduced-motion`.
   A short vibration when the turn comes.
 - Telegram's swipe down does not close the page mid-game, and closing asks first.
@@ -284,8 +316,8 @@ example program: neither real one has a way around the sign-in.
   another table.
 - The two programs against stand-ins of each other: refusals, retries, `gone`,
   a restart in the middle of a game.
-- In a browser: a full game between three tabs, on a small phone's screen and a
-  wide one.
+- In a browser: full games of 2, 3 and 10 players by different rules, on a small
+  phone's screen and a wide one; pages left open while the server is replaced.
 - With real Telegram, by the owner's go-ahead: opening from a group on a phone,
   and whether `signature` is part of the signed data, as the builder believes.
 

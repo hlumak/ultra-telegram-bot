@@ -58,6 +58,20 @@
     <h1>УНО</h1>
     <p id="lobby-text"></p>
     <ol id="seats"></ol>
+    <form id="rules">
+      <fieldset>
+        <legend>Переводити карти</legend>
+        <label><input type="radio" name="stack" value="never">ні</label>
+        <label><input type="radio" name="stack" value="twos">лише +2</label>
+        <label><input type="radio" name="stack" value="any">+2 і +4</label>
+      </fieldset>
+      <fieldset>
+        <legend>Грати</legend>
+        <label><input type="radio" name="to_last" value="false">до першого</label>
+        <label><input type="radio" name="to_last" value="true">до останнього</label>
+      </fieldset>
+    </form>
+    <button class="quiet-button" type="button" data-help>Як граємо</button>
     <div id="last" hidden>
       <h2>Минула гра</h2>
       <ol class="places"></ol>
@@ -74,8 +88,10 @@
     <ol id="players"></ol>
     <div id="middle">
       <div id="cloth" class="doily-place"></div>
-      <button id="deck" type="button"><span class="unseen">Взяти карту</span></button>
+      <button id="deck" type="button"><span id="deck-text" class="unseen">Взяти карту</span></button>
       <div id="pile" role="img"></div>
+      <b id="owed" aria-hidden="true" hidden></b>
+      <button id="ask" type="button" data-help aria-label="Як граємо">?</button>
     </div>
     <div id="log" role="log"></div>
     <div id="panel">
@@ -86,6 +102,7 @@
       </div>
       <div id="time" aria-hidden="true"><i></i></div>
       <div id="calls">
+        <button id="join" class="call-button" type="button">Сісти за стіл</button>
         <button id="uno" class="call-button" type="button">УНО!</button>
         <button id="catch" class="call-button" type="button"></button>
         <button id="pass" class="quiet-button" type="button">Лишити карту собі</button>
@@ -122,6 +139,16 @@
       <button class="main-button" value="stay" autofocus>Грати далі</button>
       <button class="quiet-button" value="leave">Вийти</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="help" aria-labelledby="help-title" closedby="any">
+  <form method="dialog">
+    <h1 id="help-title">Як граємо</h1>
+    <ul id="help-rules"></ul>
+    <h2>Кольори можна впізнати за знаками</h2>
+    <ul id="help-marks"></ul>
+    <button class="main-button" autofocus>Зрозуміло</button>
   </form>
 </dialog>
 

@@ -48,48 +48,94 @@ export const NOPE = {
   already_drew: 'Карту вже взято.',
   too_soon: 'Ще мить: дайте шанс згадати.',
   nobody_to_catch: 'Запізно: уже не спіймати.',
+  cannot_join: 'У цю гру вже не сісти. Дочекайтеся наступної.',
 };
 export const WILD4_WAITS = '«+4» можна класти, лише коли немає карт цього кольору.';
 export const NOT_CONNECTED = 'Немає звʼязку. Спробуйте ще раз за мить.';
 
+/** "🥇", or "4." for those a medal is not for. */
+export const medal = (place) => ({ 1: '🥇', 2: '🥈', 3: '🥉' })[place] ?? `${place}.`;
+
+export const MARK = { red: 'калина', yellow: 'сонце', green: 'листок', blue: 'хвиля' };
+
+/** What goes on top of `face` when the cards may be passed on. */
+const answer = (stack, face) => (stack === 'twos' ? '+2' : face === 'draw2' ? '+2, +4' : '+4');
+
+/** What to do about the cards one is about to take. */
+export const owing = ({ owed, rules, top }) => `Кладіть ${answer(rules.stack, top.face)} або беріть ${cards(owed)}`;
+
+/** The rules a game is played by, a few words each. */
+export const help = ({ stack, to_last: toLast }) => [
+  'Кладіть карту того самого кольору, числа чи знака. Немає такої, то беріть одну з колоди.',
+  {
+    never: 'Після +2 і +4 наступний одразу бере карти й пропускає хід.',
+    twos: 'На +2 можна покласти свою +2: наступному буде вже +4, потім +6. Хто не відповів, бере все й пропускає хід.',
+    any: 'На +2 можна покласти +2 або +4, а на +4 лише +4. Карти додаються: хто не відповів, бере все й пропускає хід.',
+  }[stack],
+  stack === 'any'
+    ? '+4 кладуть, лише коли немає карт потрібного кольору. У відповідь на +2 чи +4 її можна класти завжди.'
+    : '+4 кладуть, лише коли немає карт потрібного кольору.',
+  'Лишається одна карта? Тисніть «УНО!». Хто забув, того можуть спіймати, і це ще дві карти.',
+  toLast
+    ? 'Хто позбувся карт, займає місце й дивиться. Решта грає, доки з картами не лишиться хтось один.'
+    : 'Гра закінчується, щойно хтось позбувся всіх карт.',
+  'Хто спізнився, може сісти за стіл, доки ніхто не закінчив.',
+];
+
 /**
- * What happened, as lines of text and names: a name is given as `{ id }`.
- * What everybody sees anyway, such as a card that was played, is left out.
+ * What happened, as lines of `parts`, texts and names: a name is given as
+ * `{ id }`. A line that is about the person themself is their `own`. What
+ * everybody sees anyway, such as a card that was played, is left out.
  */
 export function news(events, you) {
   const lines = [];
+  let before = null;
   for (const event of events) {
     const own = event.player === you;
     const who = own ? 'Ви' : { id: event.player };
+    const tell = (...parts) => lines.push({ own, parts });
+    const follows = (what) => before?.what === what && before.player === event.player;
     switch (event.what) {
       case 'played':
-        if (event.wild) lines.push([who, own ? ' обираєте ' : ' обирає ', COLOR[event.color]]);
+        if (event.wild) tell(who, own ? ' обираєте ' : ' обирає ', COLOR[event.color]);
+        if (event.passed) tell(who, own ? ' переводите: уже +' : ' переводить: уже +', String(event.passed));
         break;
       case 'drew':
-        lines.push([who, own ? ' берете ' : ' бере ', event.count === 1 ? 'карту' : cards(event.count)]);
+        // Everybody begins with the same number of cards.
+        if (!follows('joined')) tell(who, own ? ' берете ' : ' бере ', event.count === 1 ? 'карту' : cards(event.count));
         break;
       case 'skipped':
-        lines.push([who, own ? ' пропускаєте хід' : ' пропускає хід']);
+        if (follows('drew')) lines.at(-1).parts.push(own ? ' і пропускаєте хід' : ' і пропускає хід');
+        else tell(who, own ? ' пропускаєте хід' : ' пропускає хід');
         break;
       case 'reversed':
-        lines.push(['Хід іде в інший бік']);
+        tell('Хід іде в інший бік');
         break;
       case 'called':
-        lines.push([who, own ? ' кажете «УНО!»' : ' каже «УНО!»']);
+        tell(who, own ? ' кажете «УНО!»' : ' каже «УНО!»');
         break;
       case 'caught':
-        lines.push(['Спіймано без «УНО!»']);
+        if (own) tell('Вас спіймано без «УНО!»');
+        else tell('Без «УНО!» спіймано: ', who);
         break;
       case 'reshuffled':
-        lines.push(['Колоду перемішано']);
+        tell('Колоду перемішано');
         break;
       case 'timed_out':
-        lines.push(['Час вийшов']);
+        if (own) tell('Ваш час вийшов');
+        else tell('Час вийшов: ', who);
         break;
       case 'out':
-        lines.push([who, own ? ' виходите з гри' : ' виходить із гри']);
+        tell(who, own ? ' виходите з гри' : ' виходить із гри');
+        break;
+      case 'finished':
+        tell(...(own ? ['У вас '] : [who, ': ']), event.place > 3 ? `${event.place}-те` : medal(event.place), ' місце');
+        break;
+      case 'joined':
+        tell(who, own ? ' сідаєте за стіл' : ' сідає за стіл');
         break;
     }
+    before = event;
   }
   return lines;
 }
