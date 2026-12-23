@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use frankenstein::stickers::Sticker;
 use frankenstein::types::{Message, PhotoSize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -13,7 +14,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
 use crate::app::App;
-use crate::frames::frames;
+use crate::drawings;
+use crate::frames::{frames, of_sticker};
 use crate::telegram::fetch;
 
 /// The side a photo needs to be seen well. A picture costs a token for every
@@ -28,6 +30,9 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Telegram does not say how long a video sent as a document is. This is a
 /// guess, in seconds: a shorter one just gives fewer frames.
 const UNTOLD_DURATION: u32 = 20;
+/// A sticker is drawn in a fraction of a second. One that takes longer than
+/// this is seen by its preview.
+const DRAWING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A picture the Messages API takes.
 #[derive(Debug, PartialEq)]
@@ -69,11 +74,15 @@ struct Film<'a> {
 
 /// What can be seen in `message`; empty when nothing can.
 pub async fn of(app: &App, message: &Message) -> Vec<Picture> {
-    if let Some(film) = film(message) {
-        let seen = watched(app, &film).await;
-        if !seen.is_empty() {
-            return seen;
-        }
+    let seen = if let Some(sticker) = &message.sticker {
+        in_motion(app, sticker).await
+    } else if let Some(film) = film(message) {
+        watched(app, &film).await
+    } else {
+        Vec::new()
+    };
+    if !seen.is_empty() {
+        return seen;
     }
     match still(message) {
         Some(file_id) => looked_at(app, file_id).await.into_iter().collect(),
@@ -129,7 +138,7 @@ fn still(message: &Message) -> Option<&str> {
         return fitting(sizes).map(|size| size.file_id.as_str());
     }
     if let Some(sticker) = &message.sticker {
-        // One that moves is a film or a drawing program; its preview is a picture.
+        // One that moves is no picture itself, but its preview is.
         return if sticker.is_animated || sticker.is_video {
             sticker.thumbnail.as_ref().map(|size| size.file_id.as_str())
         } else {
@@ -180,6 +189,42 @@ async fn watched(app: &App, film: &Film<'_>) -> Vec<Picture> {
         .collect()
 }
 
+/// The frames of `sticker`, if it is one that moves. Empty if it is not, or
+/// cannot be read.
+async fn in_motion(app: &App, sticker: &Sticker) -> Vec<Picture> {
+    let frames = if sticker.is_animated {
+        drawn(app, &sticker.file_id).await
+    } else if sticker.is_video {
+        let Some(ffmpeg) = app.downloader.as_ref().and_then(|tools| tools.ffmpeg()) else {
+            debug!("no ffmpeg to look at the sticker with");
+            return Vec::new();
+        };
+        match save(app, &sticker.file_id).await {
+            Ok(Some(saved)) => of_sticker(ffmpeg, saved.path()).await,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    frames.into_iter().filter_map(Picture::new).collect()
+}
+
+/// The frames of the animated sticker that Telegram keeps under `file_id`.
+async fn drawn(app: &App, file_id: &str) -> Vec<Vec<u8>> {
+    let Some(tgs) = fetch(&app.bot, file_id, PICTURE_TIMEOUT).await else {
+        return Vec::new();
+    };
+    // The bot has one thread, and the rest of it goes on meanwhile.
+    let drawing = tokio::task::spawn_blocking(move || drawings::frames(&tgs));
+    match tokio::time::timeout(DRAWING_TIMEOUT, drawing).await {
+        Ok(Ok(Ok(frames))) => return frames,
+        Ok(Ok(Err(error))) => debug!("the sticker is not drawn: {error:#}"),
+        Ok(Err(error)) => debug!("the drawing of a sticker failed: {error}"),
+        Err(_) => debug!("the sticker takes too long to draw"),
+    }
+    Vec::new()
+}
+
 /// Fetches what Telegram keeps under `file_id` to the disk, where `ffmpeg` can
 /// jump about in it. It leaves the memory before `ffmpeg` needs some.
 pub async fn save(app: &App, file_id: &str) -> io::Result<Option<NamedTempFile>> {
@@ -223,7 +268,8 @@ mod tests {
     use super::{Picture, film, media_type, of};
     use crate::app::App;
     use crate::downloader::Downloader;
-    use crate::testing::{NOTHING, Server, app, body, serve};
+    use crate::drawings;
+    use crate::testing::{NOTHING, Server, app, body, serve, serve_bytes};
 
     const FILE: (u16, &str) = (
         200,
@@ -396,21 +442,57 @@ mod tests {
         }
     }
 
+    /// A sticker of the kind given: a drawing that moves, a video, or neither.
+    fn sticker(is_animated: bool, is_video: bool) -> Message {
+        message(&format!(
+            r#""sticker":{{"file_id":"sticker","file_unique_id":"s","type":"regular",
+            "width":512,"height":512,"is_animated":{is_animated},"is_video":{is_video},
+            "file_size":9000,{THUMBNAIL}}}"#
+        ))
+    }
+
     #[tokio::test]
-    async fn a_still_sticker_is_seen_itself_and_a_moving_one_by_its_preview() {
-        for (is_animated, is_video, expected) in [
-            (false, false, "sticker"),
-            (true, false, "preview"),
-            (false, true, "preview"),
-        ] {
-            let sticker = message(&format!(
-                r#""sticker":{{"file_id":"sticker","file_unique_id":"s","type":"regular",
-                "width":512,"height":512,"is_animated":{is_animated},"is_video":{is_video},
-                {THUMBNAIL}}}"#
-            ));
-            let (seen, asked) = seen_plainly(&sticker).await;
+    async fn a_still_sticker_is_seen_itself_and_a_video_one_without_ffmpeg_by_its_preview() {
+        for (is_video, expected) in [(false, "sticker"), (true, "preview")] {
+            let (seen, asked) = seen_plainly(&sticker(false, is_video)).await;
             assert_eq!(asked, [expected]);
             assert_eq!(seen, the_picture());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drawn_sticker_is_seen_in_motion() {
+        let file = (200, FILE.1.into());
+        let telegram = serve_bytes(vec![file, (200, drawings::tests::moving_square())]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app(&telegram, &rates).await;
+
+        let seen = of(&app, &sticker(true, false)).await;
+
+        assert_eq!(asked_for(&telegram), ["sticker"]);
+        assert_eq!(seen.len(), 6);
+        assert!(
+            seen.iter()
+                .all(|picture| picture.media_type == "image/webp")
+        );
+        assert!(seen.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    #[tokio::test]
+    async fn a_moving_sticker_that_does_not_open_is_seen_by_its_preview() {
+        for (is_animated, is_video) in [(true, false), (false, true)] {
+            for replies in [
+                vec![FILE, NOT_A_PICTURE, FILE, PICTURE],
+                vec![REFUSED, FILE, PICTURE],
+            ] {
+                let telegram = serve(replies).await;
+                let (app, _dir) = app_with_ffmpeg(&telegram, "no-ffmpeg-here").await;
+
+                let seen = of(&app, &sticker(is_animated, is_video)).await;
+
+                assert_eq!(seen, the_picture());
+                assert_eq!(asked_for(&telegram), ["sticker", "preview"]);
+            }
         }
     }
 

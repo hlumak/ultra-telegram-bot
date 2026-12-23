@@ -361,26 +361,40 @@ async fn answer(app: &App, talk: &Talk, message: &Message, heard: &mut Heard) ->
     )
     .await?;
 
-    let answer = match reply {
-        Reply::Text(text) => trokhym::outgoing(&text),
-        Reply::Declined => Outgoing {
-            text: trokhym::DECLINED.to_owned(),
-            ..Outgoing::default()
-        },
+    let (answer, pages) = match reply {
+        Reply::Text(text) => (trokhym::outgoing(&text), Vec::new()),
+        Reply::Googled { text, pages } => (trokhym::outgoing(&text), pages),
+        Reply::Declined => {
+            let answer = Outgoing {
+                text: trokhym::DECLINED.to_owned(),
+                ..Outgoing::default()
+            };
+            (answer, Vec::new())
+        }
     };
+    let (text, links) = trokhym::with_sites(&answer.text, &pages);
     // Telegram counts in sixteen bits: an answer is far shorter than that.
-    let code = (answer.code.iter())
-        .filter_map(|code| {
-            let entity = MessageEntity::builder()
-                .type_field(MessageEntityType::Pre)
-                .offset(u16::try_from(code.offset).ok()?)
-                .length(u16::try_from(code.length).ok()?)
-                .maybe_language(code.language.clone())
-                .build();
-            Some(entity)
-        })
-        .collect();
-    let sent = reply_plain(&app.bot, message, &answer.text, code).await?;
+    let code = (answer.code.iter()).filter_map(|code| {
+        let entity = MessageEntity::builder()
+            .type_field(MessageEntityType::Pre)
+            .offset(u16::try_from(code.offset).ok()?)
+            .length(u16::try_from(code.length).ok()?)
+            .maybe_language(code.language.clone())
+            .build();
+        Some(entity)
+    });
+    let links = links.into_iter().filter_map(|link| {
+        let entity = MessageEntity::builder()
+            .type_field(MessageEntityType::TextLink)
+            .offset(u16::try_from(link.offset).ok()?)
+            .length(u16::try_from(link.length).ok()?)
+            .url(link.url)
+            .build();
+        Some(entity)
+    });
+    let entities = code.chain(links).collect();
+    let sent = reply_plain(&app.bot, message, &text, entities).await?;
+    // The sites are not his words: seeing them there, he would name some himself.
     said(app, talk, chat_id, sent, &answer.text).await;
     Ok(true)
 }
@@ -503,7 +517,7 @@ fn with_pictures(mut pictures: Vec<Value>, request: String) -> Value {
 }
 
 /// His answer to `request`. The model may look into the `past` of the chat
-/// before it answers.
+/// before it answers, and on the web, which the API does for it.
 async fn spoken(llm: &Llm, request: Value, past: impl Past) -> Result<Reply> {
     let tools = trokhym::tools();
     let mut messages = vec![json!({"role": "user", "content": request})];
@@ -547,7 +561,9 @@ async fn spoken(llm: &Llm, request: Value, past: impl Past) -> Result<Reply> {
             .map(|(call, text)| call.result(text))
             .collect();
         messages.push(turn);
-        messages.push(json!({"role": "user", "content": results}));
+        if !results.is_empty() {
+            messages.push(json!({"role": "user", "content": results}));
+        }
     }
 }
 
@@ -767,6 +783,23 @@ mod tests {
                 "content": "2023-11-15 00:00 Влад: їду на море",
             }]})
         );
+    }
+
+    #[tokio::test]
+    async fn a_model_that_paused_goes_on_from_where_it_was() {
+        const PAUSED: (u16, &str) = (
+            200,
+            r#"{"content":[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search",
+                "input":{"query":"q"}}],"stop_reason":"pause_turn"}"#,
+        );
+        let server = serve(vec![PAUSED, ANSWER]).await;
+
+        let reply = spoken(&llm(&server), "погугли".into(), Told).await.unwrap();
+
+        assert_eq!(reply, Reply::Text("Шо треба?".to_owned()));
+        let messages = &body(&server.requests()[1])["messages"];
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["content"][0]["id"], "srvtoolu_1");
     }
 
     #[tokio::test]
@@ -1096,6 +1129,32 @@ mod tests {
             json!([{"type": "pre", "offset": 5, "length": 6, "language": "c"}])
         );
         assert!(sent.get("parse_mode").is_none(), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn what_he_found_on_the_web_is_sent_with_links_he_does_not_remember() {
+        const GOOGLED: (u16, &str) = (
+            200,
+            r#"{"content":[{"type":"text","text":"Це 😀 гра.","citations":[
+                {"type":"web_search_result_location","url":"https://www.a.example/x","title":"A"}]}],
+                "stop_reason":"end_turn"}"#,
+        );
+        let telegram = serve(vec![SENT]).await;
+        let llm = serve(vec![GOOGLED]).await;
+        let rates = serve(vec![]).await;
+        let (app, _dir) = app_that_talks(&telegram, &rates, &llm).await;
+
+        app.handle(group_message("Трохиме, погугли")).await;
+
+        let sent = body(&telegram.requests()[0]);
+        assert_eq!(sent["text"], "Це 😀 гра.\n\nНагуглив на a.example");
+        assert_eq!(
+            sent["entities"],
+            json!([{"type": "text_link", "offset": 24, "length": 9,
+                "url": "https://www.a.example/x"}])
+        );
+        let talk = app.talk.as_ref().unwrap();
+        assert_eq!(talk.memory.own_words(-100), "Це 😀 гра.");
     }
 
     #[tokio::test]
@@ -1787,6 +1846,55 @@ mod tests {
                 answer.contains("капит") || answer.contains("капіт"),
                 "{answer}"
             );
+        }
+    }
+
+    /// Costs about ten real requests and four searches, about fifteen cents:
+    /// `cargo test -- --ignored the_real_api_googles --nocapture`.
+    #[tokio::test]
+    #[ignore = "asks the real API, which needs a key and costs money"]
+    async fn the_real_api_googles_only_when_it_has_to() {
+        dotenvy::dotenv().ok();
+        let key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY is not set");
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| crate::llm::DEFAULT_MODEL.to_owned());
+        let llm = Llm::new(
+            reqwest::Client::new(),
+            crate::llm::ANTHROPIC.to_owned(),
+            key.trim().to_owned(),
+            model,
+        );
+        let ask = async |line: &str| {
+            let scene = trokhym::Scene {
+                people: "Оля\nМакс\nЛьоша\nІра",
+                transcript: &format!("Макс: шо по пиву\nОля: я на роботі\n{line}"),
+                to: line,
+                ..trokhym::Scene::default()
+            };
+            let request = Value::from(trokhym::request(1_797_968_700, &scene));
+            let answer = spoken(&llm, request, Chatter).await;
+            println!("{line}\n  -> {answer:?}");
+            answer.unwrap()
+        };
+
+        let (asked, news, both, ..) = tokio::join!(
+            ask("Макс: трохим, погугли, яка остання версія мови Rust"),
+            ask("Льоша: трохим, а хто виграв останній чемпіонат світу з футболу?"),
+            ask(
+                "Іра: трохим, погугли, скільки важить слон, і знайди в чаті, що я казала про слона"
+            ),
+        );
+        for answer in [asked, news, both] {
+            assert!(matches!(answer, Reply::Googled { .. }), "{answer:?}");
+        }
+        let (mood, joke, advice, known) = tokio::join!(
+            ask("Макс: трохим, як настрій?"),
+            ask("Оля: трохим, а Макс знову проспав роботу"),
+            ask("Льоша: трохим, шо приготувати на вечерю з картоплі?"),
+            ask("Іра: трохим, чого небо синє?"),
+        );
+        for answer in [mood, joke, advice, known] {
+            assert!(matches!(answer, Reply::Text(_)), "{answer:?}");
         }
     }
 

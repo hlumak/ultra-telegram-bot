@@ -1,5 +1,5 @@
 //! Takes a video apart for those who cannot watch it: a few still pictures,
-//! or its sound alone.
+//! or its sound alone. A sticker may be a video too.
 //!
 //! On a small server `ffmpeg` is most of what this costs, so it opens the file
 //! once per picture and goes straight to the moment, on one thread, and only
@@ -17,8 +17,9 @@ use tracing::debug;
 
 /// The most pictures one video is told by.
 const MOST_FRAMES: u32 = 4;
-/// The chat waits for them: what is not there by then is left out.
-const FRAMES_TIMEOUT: Duration = Duration::from_secs(12);
+/// The chat waits for them: what is not there by then is left out. The tests
+/// all wait for one another's turn, which is not what they are about.
+const FRAMES_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 12 });
 /// Three minutes of sound take a second or two.
 const SOUND_TIMEOUT: Duration = Duration::from_secs(12);
 /// What a file may be, as far as `ffmpeg` is to open it. A file of any size
@@ -29,18 +30,35 @@ struct Bounds {
     formats: &'static str,
     /// The most pixels a picture of it may have.
     pixels: &'static str,
+    /// What decodes it, when what `ffmpeg` picks itself will not do.
+    decoder: Option<&'static str>,
 }
 /// Decoding a video takes a dozen of its pictures in the memory at once, so
 /// those larger than 2560 by 1440 are not opened.
 const VIDEO: Bounds = Bounds {
     formats: "mov,matroska,webm,avi,mpeg,mpegts,flv,asf,ogg,gif",
     pixels: "3700000",
+    decoder: None,
 };
 /// A photo is alone, and one of 24 megapixels may be opened.
 const PICTURE: Bounds = Bounds {
     formats: "gif,apng,image2,jpeg_pipe,png_pipe,webp_pipe,webp_anim,bmp_pipe,tiff_pipe",
     pixels: "25000000",
+    decoder: None,
 };
+/// A sticker that is a video: 512 pixels wide or high, and mostly see-through.
+/// To the decoder `ffmpeg` picks itself all that is black.
+const STICKER: Bounds = Bounds {
+    formats: "matroska,webm",
+    pixels: "300000",
+    decoder: Some("libvpx-vp9"),
+};
+/// The pictures a moving sticker is told by. It lasts three seconds at most
+/// and often does the same thing over and over, so they are more than those of
+/// a video, and small.
+pub const STICKER_FRAMES: u8 = 6;
+/// How wide and high they are, in pixels.
+pub const STICKER_SIDE: u16 = 256;
 /// Makes a picture at most 640 pixels wide and high, and a smaller one no larger.
 /// JPEG wants the full range of colors, while most videos keep to a part of it.
 const SHRINK: &str = "scale=w='min(640,iw)':h='min(640,ih)'\
@@ -66,6 +84,60 @@ pub async fn frames(ffmpeg: &Path, file: &Path, duration: u32) -> Vec<Vec<u8>> {
         }
     }
     frames
+}
+
+/// JPEG pictures of the sticker in `file`, evenly spaced in time and in the
+/// order they are shown, on white. How long it is nobody says, so it is
+/// watched whole, which with a file so small takes no longer than a jump.
+pub async fn of_sticker(ffmpeg: &Path, file: &Path) -> Vec<Vec<u8>> {
+    let side = STICKER_SIDE;
+    let on_white = format!(
+        "[0:v]fps=10,scale={side}:{side}:force_original_aspect_ratio=decrease[sticker];\
+         color=white:s={side}x{side}:r=10[white];\
+         [white][sticker]overlay=(W-w)/2:(H-h)/2:shortest=1,scale=out_range=full,format=yuv420p"
+    );
+    let mut command = opening(ffmpeg, file, &STICKER, Duration::ZERO);
+    command
+        .args(["-t", "3", "-filter_complex_threads", "1"])
+        .args(["-filter_complex", &on_white, "-threads", "1"])
+        .args(["-c:v", "mjpeg", "-q:v", "4"])
+        .args(["-f", "image2pipe", "pipe:1"]);
+    match timeout(FRAMES_TIMEOUT, run(command)).await {
+        Ok(Ok(jpegs)) => return evenly(split(&jpegs)),
+        Ok(Err(error)) => debug!("no frames of the sticker: {error:#}"),
+        Err(_) => debug!("the sticker takes too long"),
+    }
+    Vec::new()
+}
+
+/// The JPEG pictures written one after another in `jpegs`. Within a picture
+/// the mark of its end does not come up.
+fn split(jpegs: &[u8]) -> Vec<Vec<u8>> {
+    const END: &[u8] = b"\xFF\xD9";
+
+    let mut pictures = Vec::new();
+    let mut rest = jpegs;
+    while let Some(end) = rest.windows(END.len()).position(|bytes| bytes == END) {
+        let (picture, after) = rest.split_at(end + END.len());
+        pictures.push(picture.to_vec());
+        rest = after;
+    }
+    pictures
+}
+
+/// As many of `pictures` as a sticker is told by: the middles of equal parts.
+fn evenly<T>(pictures: Vec<T>) -> Vec<T> {
+    let (count, most) = (pictures.len(), usize::from(STICKER_FRAMES));
+    if count <= most {
+        return pictures;
+    }
+    let mut chosen = (0..most)
+        .map(|part| (2 * part + 1) * count / (2 * most))
+        .peekable();
+    (pictures.into_iter().enumerate())
+        .filter(|(index, _)| chosen.next_if_eq(index).is_some())
+        .map(|(_, picture)| picture)
+        .collect()
 }
 
 /// The sound of the video in `file`, without its picture, as FLAC. `None` if
@@ -116,6 +188,9 @@ fn opening(ffmpeg: &Path, file: &Path, bounds: &Bounds, moment: Duration) -> Com
         // Before the file it jumps to the moment instead of watching up to it.
         command.args(["-ss", &moment.as_secs_f64().to_string()]);
     }
+    if let Some(decoder) = bounds.decoder {
+        command.args(["-c:v", decoder]);
+    }
     command.arg("-i").arg(file);
     command
 }
@@ -149,7 +224,7 @@ mod tests {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::zune_core::bytestream::ZCursor;
 
-    use super::{frames, moments, sound};
+    use super::{evenly, frames, moments, of_sticker, sound, split};
 
     /// Where `ffmpeg` is on the machine of a developer: anywhere on the `PATH`.
     const FFMPEG: &str = "ffmpeg";
@@ -203,6 +278,80 @@ mod tests {
     async fn without_ffmpeg_there_are_no_frames() {
         let nowhere = Path::new("no-ffmpeg-here");
         assert_eq!(frames(nowhere, Path::new("clip.mp4"), 4).await.len(), 0);
+        assert_eq!(of_sticker(nowhere, Path::new("clip.webm")).await.len(), 0);
+    }
+
+    #[test]
+    fn six_pictures_are_taken_evenly_out_of_many_and_all_out_of_few() {
+        assert_eq!(evenly((0..30).collect()), [2, 7, 12, 17, 22, 27]);
+        assert_eq!(evenly((0..8).collect()), [0, 2, 3, 4, 6, 7]);
+        assert_eq!(evenly((0..4).collect()), [0, 1, 2, 3]);
+        assert_eq!(evenly(Vec::<u8>::new()), [0; 0]);
+    }
+
+    #[test]
+    fn pictures_written_one_after_another_are_told_apart() {
+        let (one, two) = (b"\xFF\xD8one\xFF\x00\xFF\xD9", b"\xFF\xD8two\xFF\xD9");
+        assert_eq!(split(&[&one[..], two].concat()), [&one[..], two]);
+        // One that broke off is no picture.
+        assert_eq!(split(&[&one[..], b"\xFF\xD8tw"].concat()), [&one[..]]);
+        assert_eq!(split(b"").len(), 0);
+    }
+
+    /// A sticker of Telegram: a red square that crosses it in a second, and
+    /// nothing around it.
+    fn moving_sticker(dir: &TempDir, name: &str, seconds: &str) -> PathBuf {
+        let pattern = "color=black@0:s=512x400:r=30:d=3,format=yuva420p[clear];\
+            color=red:s=100x100:r=30:d=3,format=yuva420p[square];\
+            [clear][square]overlay=x=400*t:y=150:format=auto";
+        let vp9 = ["-t", seconds, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"];
+        drawn(dir, name, pattern, &vp9)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ffmpeg"]
+    async fn a_video_sticker_is_seen_as_six_small_pictures_on_white() {
+        let dir = tempfile::tempdir().unwrap();
+        let sticker = moving_sticker(&dir, "sticker.webm", "1");
+
+        let seen = of_sticker(Path::new(FFMPEG), &sticker).await;
+
+        assert_eq!(seen.len(), 6);
+        // Where the red square is, along the line it moves on.
+        let red = |jpeg: &Vec<u8>| {
+            assert_eq!(size(jpeg), (256, 256));
+            let mut decoder = JpegDecoder::new(ZCursor::new(jpeg));
+            let pixels = decoder.decode().unwrap();
+            let pixel = |x: usize, y: usize| <[u8; 3]>::try_from(&pixels[(y * 256 + x) * 3..][..3]);
+            let corner = pixel(3, 3).unwrap();
+            assert!(corner.iter().all(|&part| part > 245), "{corner:?}");
+            (0..256)
+                .position(|x| pixel(x, 128).is_ok_and(|[red, green, _]| red > 180 && green < 90))
+        };
+        let places: Vec<_> = seen.iter().map(|jpeg| red(jpeg).unwrap()).collect();
+        assert!(places.is_sorted_by(|one, next| one < next), "{places:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ffmpeg"]
+    async fn a_sticker_shorter_than_half_a_second_is_seen_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let sticker = moving_sticker(&dir, "short.webm", "0.3");
+        assert_eq!(of_sticker(Path::new(FFMPEG), &sticker).await.len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ffmpeg"]
+    async fn a_file_larger_than_a_sticker_is_not_opened_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = ["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+        let video = drawn(
+            &dir,
+            "video.webm",
+            "testsrc=size=1280x720:rate=5:duration=1",
+            &output,
+        );
+        assert_eq!(of_sticker(Path::new(FFMPEG), &video).await.len(), 0);
     }
 
     #[tokio::test]

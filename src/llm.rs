@@ -25,6 +25,12 @@ const TIMEOUT: Duration = Duration::from_secs(40);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     Text(String),
+    /// A text that says what was found on the web, and the addresses of the
+    /// pages it was found on.
+    Googled {
+        text: String,
+        pages: Vec<String>,
+    },
     /// The model would not answer this.
     Declined,
 }
@@ -38,6 +44,7 @@ pub enum Step {
     Asked {
         /// Its turn, as it has to be sent back to it.
         turn: Value,
+        /// Empty when it only paused, and goes on once it has its turn back.
         calls: Vec<Call>,
     },
 }
@@ -162,6 +169,7 @@ impl Llm {
             cached = tokens("cache_read_input_tokens"),
             cache_written = tokens("cache_creation_input_tokens"),
             output = tokens("output_tokens"),
+            googled = message.usage["server_tool_use"]["web_search_requests"].as_u64(),
             "the model was paid for"
         );
         if message.stop_reason.as_deref() == Some("refusal") {
@@ -180,29 +188,49 @@ impl Llm {
                 })
             })
             .collect();
-        if !calls.is_empty() {
+        if !calls.is_empty() || message.stop_reason.as_deref() == Some("pause_turn") {
             return Ok(Step::Asked {
                 turn: json!({"role": "assistant", "content": message.content}),
                 calls,
             });
         }
 
-        let answer: String = message
-            .content
-            .iter()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect();
-        if answer.trim().is_empty() {
+        let Some(reply) = answer(&message.content) else {
             // What kinds of pieces came tells what went wrong, and gives no words away.
             let pieces: Vec<_> = (message.content.iter())
                 .filter_map(|block| block["type"].as_str())
                 .collect();
             let reason = message.stop_reason.as_deref().unwrap_or("nothing");
             bail!("the model's answer has no text in it: it stopped for {reason} after {pieces:?}");
-        }
-        Ok(Step::Said(Reply::Text(answer)))
+        };
+        Ok(Step::Said(reply))
     }
+}
+
+/// The answer that the pieces of a turn hold. `None` if there are no words in it.
+fn answer(content: &[Value]) -> Option<Reply> {
+    // What it says before a search is that it is about to search.
+    let searched = (content.iter())
+        .rposition(|block| block["type"] == "web_search_tool_result")
+        .map_or(0, |last| last + 1);
+    let said = || (content[searched..].iter()).filter(|block| block["type"] == "text");
+
+    let text: String = (said().filter_map(|block| block["text"].as_str())).collect();
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut pages: Vec<String> = Vec::new();
+    let citations = said().filter_map(|block| block["citations"].as_array());
+    for page in (citations.flatten()).filter_map(|citation| citation["url"].as_str()) {
+        if !pages.iter().any(|known| known == page) {
+            pages.push(page.to_owned());
+        }
+    }
+    Some(if pages.is_empty() {
+        Reply::Text(text)
+    } else {
+        Reply::Googled { text, pages }
+    })
 }
 
 /// Whether the API can hand a request this model declines to another one.
@@ -399,6 +427,64 @@ mod tests {
         let sent = body(&server.requests()[0]);
         assert_eq!(sent["tools"], tools);
         assert_eq!(sent["tool_choice"], json!({"type": "none"}));
+    }
+
+    #[tokio::test]
+    async fn an_answer_found_on_the_web_names_its_pages() {
+        // What is said before the search is not the answer, and a page may be cited twice.
+        let found = r#"{"content":[
+            {"type":"text","text":"Зараз гляну."},
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"q"}},
+            {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+                {"type":"web_search_result","url":"https://c.example/","title":"C"}]},
+            {"type":"text","text":"Це "},
+            {"type":"text","text":"гра","citations":[
+                {"type":"web_search_result_location","url":"https://a.example/x","title":"A"},
+                {"type":"web_search_result_location","url":"https://b.example/","title":"B"}]},
+            {"type":"text","text":" 2016 року","citations":[
+                {"type":"web_search_result_location","url":"https://a.example/x","title":"A"}]},
+            {"type":"text","text":"."}],
+            "stop_reason":"end_turn","usage":{"server_tool_use":{"web_search_requests":1}}}"#;
+        let server = serve(vec![(200, found)]).await;
+
+        let reply = llm(&server, "claude-haiku-5-5").reply("s", "u").await;
+
+        let expected = Reply::Googled {
+            text: "Це гра 2016 року.".to_owned(),
+            pages: vec!["https://a.example/x".into(), "https://b.example/".into()],
+        };
+        assert_eq!(reply.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_owes_nothing_to_the_web_names_no_pages() {
+        let found = r#"{"content":[
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"q"}},
+            {"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[]},
+            {"type":"text","text":"Нема такого."}],"stop_reason":"end_turn"}"#;
+        let server = serve(vec![(200, found)]).await;
+        let reply = llm(&server, "claude-haiku-5-5").reply("s", "u").await;
+        assert_eq!(reply.unwrap(), Reply::Text("Нема такого.".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_was_paused_is_handed_over_to_be_sent_back() {
+        let paused = r#"{"content":[{"type":"text","text":"Шукаю"},
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"q"}}],
+            "stop_reason":"pause_turn"}"#;
+        let server = serve(vec![(200, paused)]).await;
+
+        let turn = llm(&server, "claude-haiku-5-5")
+            .turn("s", &json!([]), None)
+            .await
+            .unwrap();
+
+        let Step::Asked { turn, calls } = turn else {
+            panic!("the turn is taken for an answer: {turn:?}");
+        };
+        assert_eq!(turn["role"], "assistant");
+        assert_eq!(turn["content"][1]["id"], "srvtoolu_1");
+        assert_eq!(calls, []);
     }
 
     #[tokio::test]

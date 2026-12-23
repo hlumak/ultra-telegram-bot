@@ -53,8 +53,9 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   - Sharp-tongued, swears, helps when asked and loses patience with silly questions
   - Follows the conversation: he sees the last 60 messages of the chat, and
     searches the older ones when asked about them
-  - Looks at photos, videos and stickers, and hears voice messages if
-    `STT_API_KEY` is set
+  - Looks at photos, videos and stickers, the moving ones too, and hears voice
+    messages if `STT_API_KEY` is set
+  - Searches the web when asked to, or when he cannot answer without it
   - Off unless `LLM_API_KEY` is set
 - **Keyboard removal**: clears a reply keyboard stuck in the chat
 - Works in groups, supergroups and forum topics
@@ -171,7 +172,10 @@ replies to, and at no others: to show him something, call him in a reply to it.
 The model takes no video, so the bot cuts up to four frames out of it with its
 own `ffmpeg`. Of a video over 20 MB, which the Bot API does not hand to bots, or
 larger than 2560 by 1440, which takes too much memory, he sees only the small
-preview. An answer about a picture costs about twice as much as one without.
+preview. A sticker that moves he sees in up to six small pictures: a video one is
+cut by `ffmpeg`, and a drawn one (`.tgs`) the bot draws itself. One it cannot
+draw, about one in twenty, he sees by its preview. An answer about a picture
+costs about twice as much as one without.
 
 The model takes no sound either. With `STT_API_KEY` set, a voice or a round
 video message is turned into text by Groq when it replies to one of his answers,
@@ -206,6 +210,13 @@ ago"): up to 80 messages, 400 characters of each. What is from before the bot
 began to write down comes from Telegram, in a supergroup and with `API_ID` and
 `API_HASH` set; it is sent to the model and not stored. He looks back at most
 three times for one answer, and each time costs one more request to the model.
+
+He searches the web only when somebody asks him to, or asks about a fact he does
+not know or that may have changed. Anthropic's API does the search, twice at most
+for one answer, and he names the sites he took the answer from, with links to the
+pages. The search gets a query the model words; it is told to leave out the
+people of the chat and what they said of themselves. A search costs a cent, and
+reading what it found about two more, ten times as much as a usual answer.
 
 With `API_ID` and `API_HASH` set he is also told who is in the group, bots among
 them (the first hundred names and usernames, asked of Telegram once an hour),

@@ -7,6 +7,7 @@ mod app;
 mod command;
 mod config;
 mod downloader;
+mod drawings;
 mod ears;
 mod frames;
 mod games;

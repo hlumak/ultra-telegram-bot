@@ -193,6 +193,12 @@ impl Server {
 /// up a reply and is not kept. Whether the bot gets to send one depends on
 /// how fast the work it accompanies is done, which a test cannot know.
 pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
+    let bytes = |(status, reply): (u16, &str)| (status, reply.as_bytes().to_vec());
+    serve_bytes(replies.into_iter().map(bytes).collect()).await
+}
+
+/// The same server for files, which are not always text.
+pub async fn serve_bytes(replies: Vec<(u16, Vec<u8>)>) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -218,16 +224,19 @@ pub async fn serve(replies: Vec<(u16, &'static str)>) -> Server {
     Server { url, requests }
 }
 
+/// What a server has yet to answer: a status and a body each.
+type Replies = VecDeque<(u16, Vec<u8>)>;
+
 /// Reads the request that comes through `socket` and gives it the next of the
 /// `replies`. With none left the connection is closed.
 async fn answer(
     mut socket: TcpStream,
-    replies: Arc<Mutex<VecDeque<(u16, &'static str)>>>,
+    replies: Arc<Mutex<Replies>>,
     seen: Arc<Mutex<Vec<String>>>,
 ) {
     let request = read_request(&mut socket).await;
     let (status, reply) = if is_status(&request) {
-        DONE
+        (DONE.0, DONE.1.as_bytes().to_vec())
     } else {
         // Taken together, so that the requests are kept in the order they are answered.
         let mut replies = replies.lock().unwrap();
@@ -240,10 +249,11 @@ async fn answer(
 
     let response = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+         content-length: {}\r\nconnection: close\r\n\r\n",
         reply.len()
     );
-    socket.write_all(response.as_bytes()).await.unwrap();
+    let response = [response.into_bytes(), reply].concat();
+    socket.write_all(&response).await.unwrap();
 }
 
 /// Whether the request only sets the status a chat shows while the bot works.
