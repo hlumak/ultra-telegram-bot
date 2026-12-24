@@ -33,6 +33,8 @@ const RESULT: &str = "musicResponsiveListItemRenderer";
 const SEPARATOR: &str = " • ";
 /// The length of a song's id.
 const ID_LENGTH: usize = 11;
+/// What stands between the artist and the title in the name of a song.
+const NAME_SEPARATOR: &str = " – ";
 
 /// A song in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +54,18 @@ impl Song {
         if self.artist.is_empty() {
             self.title.clone()
         } else {
-            format!("{} – {}", self.artist, self.title)
+            format!("{}{NAME_SEPARATOR}{}", self.artist, self.title)
+        }
+    }
+
+    /// The song `id` whose [`name`](Self::name) is `name`.
+    pub fn named(id: &str, name: &str, duration: Option<u32>) -> Self {
+        let (artist, title) = name.split_once(NAME_SEPARATOR).unwrap_or(("", name));
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            duration,
         }
     }
 }
@@ -207,7 +220,7 @@ fn column(result: &Value, index: usize) -> String {
 }
 
 /// Reads a length written as `3:49` or `1:02:03`.
-fn seconds(text: &str) -> Option<u32> {
+pub fn seconds(text: &str) -> Option<u32> {
     let parts: Vec<&str> = text.split(':').collect();
     if !(2..=3).contains(&parts.len()) {
         return None;

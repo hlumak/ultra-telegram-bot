@@ -25,6 +25,7 @@ use yt_dlp::executor::Executor;
 
 use crate::media_links;
 use crate::music::{self, Song};
+use crate::soundcloud;
 
 /// The Bot API refuses uploads larger than this.
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
@@ -83,8 +84,8 @@ pub struct Settings {
     /// Whether a post `TikTok` blocks in the bot's region may be fetched
     /// through [`THIRD_PARTY_API`], which then gets to see the link.
     pub third_party_fallback: bool,
-    /// A proxy to fetch songs through, as `yt-dlp --proxy` takes it. `YouTube`
-    /// turns away many servers, which then need a way around.
+    /// A proxy to fetch songs from `YouTube` through, as `yt-dlp --proxy` takes
+    /// it: the site turns away many servers, which then need a way around.
     pub music_proxy: Option<String>,
 }
 
@@ -138,7 +139,17 @@ pub struct Track {
     pub artist: String,
     /// In seconds.
     pub duration: Option<u32>,
+    pub source: Source,
     _dir: TempDir,
+}
+
+/// Where a song came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The very song that was picked.
+    YouTube,
+    /// Somebody's upload of the song that was picked, chosen by its name and length.
+    SoundCloud,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +471,15 @@ impl Downloader {
         self
     }
 
+    /// A downloader for tests whose `yt-dlp` is a script: see what it answers
+    /// in `fixtures/yt-dlp.sh`.
+    #[cfg(all(test, unix))]
+    pub fn turned_away(work_dir: PathBuf) -> Self {
+        let mut downloader = Self::without_tools(work_dir);
+        downloader.yt_dlp = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/yt-dlp.sh");
+        downloader
+    }
+
     /// A downloader whose tools are missing, for tests: whatever it is asked
     /// to fetch fails.
     #[cfg(test)]
@@ -484,18 +504,42 @@ impl Downloader {
         }
     }
 
-    /// Downloads the song `id` of the catalog as audio, with its cover, for
-    /// Telegram's music player. The id must have passed [`music::is_song_id`].
-    pub async fn song(&self, id: &str) -> Result<Track, DownloadError> {
+    /// Downloads a song of the catalog as audio, with its cover, for Telegram's
+    /// music player. Its id must have passed [`music::is_song_id`].
+    ///
+    /// When `YouTube` does not give the song, a track of `SoundCloud` may stand
+    /// in for it; when none does, the error says what `YouTube` answered.
+    pub async fn song(&self, song: &Song) -> Result<Track, DownloadError> {
         let _slot = self
             .slots
             .acquire()
             .await
             .context("the downloader is shut down")?;
 
+        let refusal = match self.youtube_song(&song.id).await {
+            Err(DownloadError::TooLarge) => return Err(DownloadError::TooLarge),
+            Err(refusal) => refusal,
+            done => return done,
+        };
+        match self.soundcloud_song(song).await {
+            Ok(Some(track)) => Ok(track),
+            Ok(None) => {
+                info!(id = song.id, "SoundCloud has no such song in full either");
+                Err(refusal)
+            }
+            Err(error) => {
+                warn!(id = song.id, "SoundCloud did not help: {error:#}");
+                Err(refusal)
+            }
+        }
+    }
+
+    async fn youtube_song(&self, id: &str) -> Result<Track, DownloadError> {
         let mut attempt = 1;
         loop {
-            let error = match self.song_once(id).await {
+            let dir = self.new_dir()?;
+            let arguments = self.youtube_arguments(id, dir.path());
+            let error = match self.track(arguments, dir, None).await {
                 Err(DownloadError::Failed(error)) => error,
                 outcome => return outcome,
             };
@@ -515,14 +559,49 @@ impl Downloader {
         }
     }
 
-    async fn song_once(&self, id: &str) -> Result<Track, DownloadError> {
-        let dir = self.new_dir()?;
-        let output = run(
-            &self.yt_dlp,
-            self.song_arguments(id, dir.path()),
-            DOWNLOAD_TIMEOUT,
-        )
-        .await?;
+    /// Looks for `song` on `SoundCloud` and downloads the first track that can
+    /// stand in for it. `None` when there is none to be had in full.
+    async fn soundcloud_song(&self, song: &Song) -> Result<Option<Track>> {
+        // Nothing tells the song from its other versions without its length.
+        if song.duration.is_none() {
+            return Ok(None);
+        }
+        let arguments = [
+            "--flat-playlist".to_owned(),
+            "--no-warnings".to_owned(),
+            "--socket-timeout".to_owned(),
+            "15".to_owned(),
+            "--print".to_owned(),
+            soundcloud::LISTING.to_owned(),
+            "--".to_owned(),
+            soundcloud::search_address(song),
+        ];
+        let output = run(&self.yt_dlp, arguments, SEARCH_TIMEOUT).await?;
+
+        for found in soundcloud::stand_ins(song, soundcloud::listed(&output)) {
+            let dir = self.new_dir()?;
+            let arguments = self.soundcloud_arguments(&found.id, dir.path());
+            match self.track(arguments, dir, Some(song)).await {
+                Ok(track) => {
+                    info!(id = song.id, track = found.id, "found on SoundCloud");
+                    return Ok(Some(track));
+                }
+                // Encrypted, or only a preview: common, and the next one may do.
+                Err(error) => info!(track = found.id, "passing over a track: {error:#}"),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs `yt-dlp` with `arguments`, which make it put a song into `dir`. The
+    /// song goes by the names of `known`, or else by those the site gives it.
+    async fn track(
+        &self,
+        arguments: Vec<String>,
+        dir: TempDir,
+        known: Option<&Song>,
+    ) -> Result<Track, DownloadError> {
+        let output = run(&self.yt_dlp, arguments, DOWNLOAD_TIMEOUT).await?;
 
         // Yt-dlp skips a file it knows to be too large and still exits cleanly.
         let path = dir.path().join("audio.m4a");
@@ -539,14 +618,26 @@ impl Downloader {
             .find_map(|line| serde_json::from_str(line).ok())
             .unwrap_or_default();
         let duration = info.duration.and_then(whole);
-        let (title, artist) = info.names();
+        let (title, artist, source) = if let Some(song) = known {
+            (song.title.clone(), song.artist.clone(), Source::SoundCloud)
+        } else {
+            let (title, artist) = info.names();
+            (title, artist, Source::YouTube)
+        };
         // Whoever saves the song from the chat gets a file with a name that says what it is.
         let named = dir.path().join(song_file_name(&title, &artist));
         let path = match tokio::fs::rename(&path, &named).await {
             Ok(()) => named,
             Err(_) => path,
         };
-        let cover = dir.path().join("audio.jpg");
+        let mut cover = dir.path().join("audio.jpg");
+        if source == Source::SoundCloud && cover.exists() {
+            let small = dir.path().join("cover.jpg");
+            if let Err(error) = self.shrink_cover(&cover, &small).await {
+                info!("a song goes without its cover: {error:#}");
+            }
+            cover = small;
+        }
         let has_cover = tokio::fs::metadata(&cover)
             .await
             .is_ok_and(|metadata| metadata.len() > 0 && metadata.len() <= MAX_COVER_BYTES);
@@ -556,11 +647,32 @@ impl Downloader {
             title,
             artist,
             duration,
+            source,
             _dir: dir,
         })
     }
 
-    fn song_arguments(&self, id: &str, dir: &Path) -> Vec<String> {
+    /// Makes a cover of the picture at `path`. `yt-dlp` does it by itself, but
+    /// only to a picture it converts, and those of `SoundCloud` are JPEG already.
+    async fn shrink_cover(&self, path: &Path, cover: &Path) -> Result<()> {
+        let ffmpeg = self.ffmpeg.as_ref().context("ffmpeg is not installed")?;
+        let arguments = [
+            "-loglevel".to_owned(),
+            "error".to_owned(),
+            "-i".to_owned(),
+            path_string(path),
+            "-vf".to_owned(),
+            cover_filter(),
+            "-q:v".to_owned(),
+            "4".to_owned(),
+            path_string(cover),
+        ];
+        run(ffmpeg, arguments, DOWNLOAD_TIMEOUT).await.map(drop)
+    }
+
+    /// What makes `yt-dlp` save the audio in one of `formats` into `dir`, with
+    /// its cover. The address is still to be added.
+    fn audio_arguments(&self, formats: &str, dir: &Path) -> Vec<String> {
         let mut arguments: Vec<String> = [
             "--no-playlist",
             "--no-warnings",
@@ -570,14 +682,9 @@ impl Downloader {
             "15",
             "--max-filesize",
             "50M",
-            // The site's own AAC goes into the file as it is: nothing is
-            // encoded again, which a small server would feel.
-            "--format",
-            "bestaudio[ext=m4a]/bestaudio/best",
             "--extract-audio",
             "--audio-format",
             "m4a",
-            "--embed-metadata",
             "--write-thumbnail",
             "--convert-thumbnails",
             "jpg",
@@ -585,16 +692,27 @@ impl Downloader {
         .map(String::from)
         .into();
 
-        // A song's picture is its square cover in the middle of a wide frame.
         arguments.extend([
             "--postprocessor-args".into(),
-            format!(
-                "ThumbnailsConvertor+ffmpeg_o:-vf crop=ih:ih,scale={COVER_SIDE}:{COVER_SIDE} -q:v 4"
-            ),
+            format!("ThumbnailsConvertor+ffmpeg_o:-vf {} -q:v 4", cover_filter()),
         ]);
         if let Some(ffmpeg) = &self.ffmpeg {
             arguments.extend(["--ffmpeg-location".into(), path_string(ffmpeg)]);
         }
+        arguments.extend([
+            "--format".into(),
+            formats.into(),
+            "--output".into(),
+            path_string(&dir.join("audio.%(ext)s")),
+        ]);
+        arguments
+    }
+
+    fn youtube_arguments(&self, id: &str, dir: &Path) -> Vec<String> {
+        // The site's own AAC goes into the file as it is: nothing is encoded
+        // again, which a small server would feel.
+        let mut arguments = self.audio_arguments("bestaudio[ext=m4a]/bestaudio/best", dir);
+        arguments.push("--embed-metadata".into());
         if let Some(cookies) = &self.settings.cookies {
             arguments.extend(["--cookies".into(), path_string(cookies)]);
         }
@@ -607,13 +725,18 @@ impl Downloader {
                 format!("deno:{}", path_string(deno)),
             ]);
         }
-        arguments.extend([
-            "--output".into(),
-            path_string(&dir.join("audio.%(ext)s")),
-            // Everything after `--` is an address, never an option.
-            "--".into(),
-            music::song_url(id),
-        ]);
+        // Everything after `--` is an address, never an option.
+        arguments.extend(["--".into(), music::song_url(id)]);
+        arguments
+    }
+
+    /// No names are written into the file: they would be the uploader's, not
+    /// the artist's.
+    fn soundcloud_arguments(&self, id: &str, dir: &Path) -> Vec<String> {
+        // A preview is 30 seconds of a song that only subscribers hear in full.
+        let formats = "bestaudio[ext=m4a][format_id!*=preview]/bestaudio[format_id!*=preview]";
+        let mut arguments = self.audio_arguments(formats, dir);
+        arguments.extend(["--".into(), soundcloud::track_address(id)]);
         arguments
     }
 
@@ -854,6 +977,12 @@ impl SongInfo {
             ),
         }
     }
+}
+
+/// What `ffmpeg` does to the picture of a song: its square cover is in the
+/// middle of a wide frame.
+fn cover_filter() -> String {
+    format!("crop=ih:ih,scale={COVER_SIDE}:{COVER_SIDE}")
 }
 
 /// The name of the file a song is sent as: "Artist - Title.m4a", without
@@ -1263,11 +1392,14 @@ fn whole(value: f64) -> Option<u32> {
 mod tests {
     use std::path::Path;
 
+    #[cfg(unix)]
+    use super::{DownloadError, Source, Track};
     use super::{
         Downloader, FileKind, Info, MAX_CONCURRENCY, Problem, SongInfo, ThirdPartyReply,
         clear_leftovers, default_concurrency, largest_file, listed_songs, media_files,
         song_file_name, whole,
     };
+    use crate::music::Song;
 
     #[test]
     fn metadata_numbers_are_rounded_and_nonsense_is_dropped() {
@@ -1378,7 +1510,7 @@ mod tests {
         let dir = Path::new("work");
         let mut downloader = Downloader::without_tools(dir.to_owned());
 
-        let plain = downloader.song_arguments("uiK5NT9yQBQ", dir);
+        let plain = downloader.youtube_arguments("uiK5NT9yQBQ", dir);
         let tail = &plain[plain.len() - 2..];
         assert_eq!(
             tail,
@@ -1391,7 +1523,7 @@ mod tests {
         downloader.settings.music_proxy = Some("socks5://127.0.0.1:1080".to_owned());
         downloader.settings.cookies = Some("cookies.txt".into());
         downloader.deno = Some("libs/deno".into());
-        let arguments = downloader.song_arguments("uiK5NT9yQBQ", dir);
+        let arguments = downloader.youtube_arguments("uiK5NT9yQBQ", dir);
         let follows = |option: &str| {
             let at = arguments.iter().position(|argument| argument == option);
             at.map(|at| arguments[at + 1].as_str())
@@ -1400,6 +1532,99 @@ mod tests {
         assert_eq!(follows("--cookies"), Some("cookies.txt"));
         assert_eq!(follows("--js-runtimes"), Some("deno:libs/deno"));
         assert_eq!(arguments[arguments.len() - 2], "--");
+    }
+
+    #[test]
+    fn a_track_of_soundcloud_is_asked_for_in_full_and_without_the_logins() {
+        let dir = Path::new("work");
+        let mut downloader = Downloader::without_tools(dir.to_owned());
+        downloader.settings.music_proxy = Some("socks5://127.0.0.1:1080".to_owned());
+        downloader.settings.cookies = Some("cookies.txt".into());
+
+        let arguments = downloader.soundcloud_arguments("1409666920", dir);
+
+        let format = arguments.iter().position(|argument| argument == "--format");
+        let formats = &arguments[format.unwrap() + 1];
+        assert!(
+            formats
+                .split('/')
+                .all(|format| format.contains("[format_id!*=preview]")),
+            "{formats}"
+        );
+        for absent in ["--proxy", "--cookies", "--embed-metadata"] {
+            assert!(
+                !arguments.iter().any(|argument| argument == absent),
+                "{absent}"
+            );
+        }
+        assert_eq!(
+            arguments[arguments.len() - 2..],
+            ["--", "https://api.soundcloud.com/tracks/1409666920"]
+        );
+    }
+
+    /// What comes of a song on a server that `YouTube` turns away.
+    #[cfg(unix)]
+    async fn fetched(id: &str, title: &str) -> Result<Track, DownloadError> {
+        let dir = tempfile::tempdir().unwrap();
+        let song = Song::named(id, &format!("Король и Шут – {title}"), Some(192));
+        let downloader = Downloader::turned_away(dir.path().to_owned());
+        downloader.song(&song).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_song_that_youtube_gives_is_not_looked_for_elsewhere() {
+        let track = fetched("givenbyyout", "Лесник").await.unwrap();
+
+        assert_eq!(track.source, Source::YouTube);
+        assert_eq!(track.duration, Some(192));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_song_that_youtube_refuses_comes_from_soundcloud_under_its_own_name() {
+        // The label's own upload is encrypted, so it is the next one that comes.
+        let track = fetched("aaaaaaaaaaa", "Лесник").await.unwrap();
+
+        assert_eq!(track.source, Source::SoundCloud);
+        assert_eq!(track.title, "Лесник");
+        assert_eq!(track.artist, "Король и Шут");
+        assert_eq!(track.duration, Some(190));
+        let name = track.path.file_name().unwrap();
+        assert_eq!(name, "Король и Шут - Лесник.m4a");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_song_that_nobody_gives_fails_the_way_youtube_failed() {
+        for title in ["Encrypted", "Unknown", "Unreachable"] {
+            let outcome = fetched("aaaaaaaaaaa", title).await;
+            assert!(matches!(outcome, Err(DownloadError::Refused)), "{title}");
+        }
+    }
+
+    /// The tools at `YT_DLP` and `FFMPEG`, for the tests that ask the real sites.
+    fn real_tools(work_dir: &Path) -> Downloader {
+        let tool = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+        let mut downloader =
+            Downloader::without_tools(work_dir.to_owned()).with_ffmpeg(tool("FFMPEG").into());
+        downloader.yt_dlp = tool("YT_DLP").into();
+        downloader
+    }
+
+    #[tokio::test]
+    #[ignore = "asks the real SoundCloud, which needs yt-dlp and ffmpeg"]
+    async fn a_song_comes_whole_from_the_real_soundcloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = Song::named("aaaaaaaaaaa", "Океан Ельзи – Обійми", Some(225));
+
+        let track = real_tools(dir.path()).soundcloud_song(&song).await;
+
+        let track = track.unwrap().expect("no track was found");
+        let bytes = std::fs::metadata(&track.path).unwrap().len();
+        assert!(bytes > 1_000_000, "{bytes} bytes");
+        assert!(track.cover.is_some());
     }
 
     #[test]

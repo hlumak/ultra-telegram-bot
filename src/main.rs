@@ -24,6 +24,7 @@ mod pictures;
 mod quote;
 mod quoted;
 mod rates;
+mod soundcloud;
 mod store;
 mod tag_message;
 mod telegram;

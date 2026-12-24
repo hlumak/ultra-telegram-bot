@@ -20,7 +20,7 @@ use frankenstein::types::{
 use tracing::{info, warn};
 
 use crate::app::App;
-use crate::downloader::{DownloadError, Track};
+use crate::downloader::{DownloadError, Source, Track};
 use crate::handlers::access;
 use crate::handlers::convert::REMOVE;
 use crate::music::{self, Song};
@@ -29,6 +29,8 @@ use crate::texts;
 
 /// What the data of a song's button starts with; the id of the song follows.
 const PICK: &str = "song:";
+/// What stands before the length of a song on its button.
+const LENGTH: &str = " · ";
 /// The longest name shown on a button; Telegram cuts longer ones mid-word.
 const MAX_NAME_CHARS: usize = 48;
 
@@ -124,9 +126,21 @@ fn label(song: &Song) -> String {
         label = format!("{}…", label.trim_end());
     }
     if let Some(duration) = song.duration {
-        label = format!("{label} · {}", music::clock(duration));
+        label = format!("{label}{LENGTH}{}", music::clock(duration));
     }
     label
+}
+
+/// The song `id` as its button tells it: the reverse of [`label`], except that
+/// a long name stays cut.
+fn on_button(id: &str, label: &str) -> Song {
+    let length = label
+        .rsplit_once(LENGTH)
+        .and_then(|(name, length)| Some((name, music::seconds(length)?)));
+    match length {
+        Some((name, duration)) => Song::named(id, name, Some(duration)),
+        None => Song::named(id, label, None),
+    }
 }
 
 /// The id of the song whose button carries `data`; `None` for other buttons
@@ -153,7 +167,7 @@ pub async fn pick(app: &App, query: &CallbackQuery, id: &str) -> Result<()> {
     let song = name_on_button(list, id);
     redraw(app, list, &texts::MUSIC_LOADING.replace("{song}", &song)).await;
 
-    match deliver(app, list, id).await {
+    match deliver(app, list, &on_button(id, &song)).await {
         Ok(()) => {
             info!(chat = list.chat.id, id, song, "song sent");
             let params = DeleteMessageParams::builder()
@@ -172,9 +186,10 @@ pub async fn pick(app: &App, query: &CallbackQuery, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends the song `id` in answer to the command the list answered. On a
-/// failure returns what to tell the chat, with `{song}` for the song's name.
-async fn deliver(app: &App, list: &Message, id: &str) -> Result<(), &'static str> {
+/// Sends `song` in answer to the command the list answered. On a failure
+/// returns what to tell the chat, with `{song}` for the song's name.
+async fn deliver(app: &App, list: &Message, song: &Song) -> Result<(), &'static str> {
+    let id = song.id.as_str();
     // A song the bot sent before is still with Telegram: no need to fetch it again.
     match app.store.song_file(id).await {
         Ok(Some(file_id)) => match send(app, list, file_id.into(), None).await {
@@ -197,7 +212,7 @@ async fn deliver(app: &App, list: &Message, id: &str) -> Result<(), &'static str
         return Err(texts::MUSIC_FAILED);
     };
     let target = Target::of(list);
-    let fetching = downloader.song(id);
+    let fetching = downloader.song(song);
     let track = with_chat_action(&app.bot, target, ChatAction::UploadDocument, fetching)
         .await
         .map_err(|error| match error {
@@ -220,7 +235,9 @@ async fn deliver(app: &App, list: &Message, id: &str) -> Result<(), &'static str
             warn!(id, "sending a song failed: {error:#}");
             texts::MUSIC_FAILED
         })?;
-    if let Some(file_id) = file_id
+    // A stand-in is not remembered: next time YouTube may give the song itself.
+    if track.source == Source::YouTube
+        && let Some(file_id) = file_id
         && let Err(error) = app.store.set_song_file(id, &file_id).await
     {
         warn!(id, "cannot remember the file of a song: {error:#}");
@@ -245,6 +262,11 @@ async fn send(
         .chat_id(target.chat_id)
         .maybe_message_thread_id(target.thread_id)
         .audio(audio)
+        .maybe_caption(
+            track
+                .filter(|track| track.source == Source::SoundCloud)
+                .map(|_| texts::MUSIC_FROM_SOUNDCLOUD.to_owned()),
+        )
         .maybe_title(track.map(|track| track.title.clone()))
         .maybe_performer(artist)
         .maybe_duration(track.and_then(|track| track.duration))
@@ -294,7 +316,7 @@ mod tests {
     use frankenstein::types::CallbackQuery;
     use serde_json::Value;
 
-    use super::{label, picked};
+    use super::{label, on_button, picked};
     use crate::app::App;
     use crate::downloader::Downloader;
     use crate::music::{Catalog, Song};
@@ -373,6 +395,31 @@ mod tests {
         let long = label(&song);
         assert!(long.ends_with("… · 1:01"), "{long}");
         assert!(long.chars().count() <= 48 + "… · 1:01".chars().count());
+    }
+
+    #[test]
+    fn a_song_is_read_back_from_its_button() {
+        let mut song = Song {
+            id: DEAD_DANCE.to_owned(),
+            title: "The Dead Dance".to_owned(),
+            artist: "Lady Gaga".to_owned(),
+            duration: Some(229),
+        };
+        assert_eq!(on_button(DEAD_DANCE, &label(&song)), song);
+
+        song.title = "Judas · 1:2:3:4 – Live".to_owned();
+        song.duration = None;
+        assert_eq!(on_button(DEAD_DANCE, &label(&song)), song);
+
+        song.artist = String::new();
+        song.title = "Intro".to_owned();
+        song.duration = Some(3723);
+        assert_eq!(on_button(DEAD_DANCE, &label(&song)), song);
+
+        song.title = "Дуже ".repeat(20);
+        let cut = on_button(DEAD_DANCE, &label(&song));
+        assert!(cut.title.ends_with("Дуже Дуж…"), "{}", cut.title);
+        assert_eq!(cut.duration, Some(3723));
     }
 
     #[test]
@@ -541,6 +588,60 @@ mod tests {
         );
         // The list is free again: another press would be served.
         assert!(app.claim_song_list(-100, 9).is_some());
+    }
+
+    /// Has the bot fetch a song on a server that `YouTube` turns away, and
+    /// returns what it sent instead of the list, and what it remembers.
+    #[cfg(unix)]
+    async fn picked_when_turned_away(name: &str, answers: Vec<(u16, &'static str)>) -> Picked {
+        let telegram = serve(answers).await;
+        let (mut app, dir) = app(&telegram, &serve(vec![]).await).await;
+        app.downloader = Some(Arc::new(Downloader::turned_away(dir.path().to_owned())));
+        let mut press = serde_json::to_value(press("song:uiK5NT9yQBQ")).unwrap();
+        press["message"]["reply_markup"]["inline_keyboard"][0][0]["text"] = name.into();
+
+        app.handle_callback(serde_json::from_value(press).unwrap())
+            .await;
+
+        Picked {
+            requests: telegram.requests(),
+            remembered: app.store.song_file(DEAD_DANCE).await.unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    struct Picked {
+        requests: Vec<String>,
+        remembered: Option<String>,
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_song_from_soundcloud_says_so_and_is_not_taken_for_the_original() {
+        let answers = vec![DONE, DONE, AUDIO_SENT, DONE];
+        let picked = picked_when_turned_away("Король и Шут – Лесник · 3:12", answers).await;
+
+        let audio = picked
+            .requests
+            .iter()
+            .find(|request| method(request) == "sendAudio")
+            .expect("no audio was sent");
+        assert!(audio.contains(texts::MUSIC_FROM_SOUNDCLOUD), "{audio}");
+        assert_eq!(picked.remembered, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_song_that_no_source_gives_is_told_about() {
+        let answers = vec![DONE, DONE, DONE];
+        let picked = picked_when_turned_away("Хтось – Щось · 3:12", answers).await;
+
+        let last = picked.requests.last().unwrap();
+        assert_eq!(method(last), "editMessageText");
+        assert_eq!(
+            body(last)["text"],
+            texts::MUSIC_REFUSED.replace("{song}", "Хтось – Щось · 3:12")
+        );
     }
 
     #[tokio::test]

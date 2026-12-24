@@ -94,7 +94,9 @@ pub const MUSIC_FAILED: &str = "Не вдалося завантажити: {son
 pub const MUSIC_TOO_LARGE: &str = "Файл завеликий: {song}. Telegram приймає від ботів до 50 МБ.";
 /// `{song}` is the song that was picked.
 pub const MUSIC_REFUSED: &str =
-    "Джерело музики зараз відмовляє серверу бота 🚧 Не вдалося завантажити: {song}";
+    "YouTube не пускає сервер бота, а на SoundCloud цієї пісні повністю немає 🚧 {song}";
+/// Under a song that did not come from where the list of songs did.
+pub const MUSIC_FROM_SOUNDCLOUD: &str = "☁️ Версія з SoundCloud";
 /// `{song}` is the song that was picked.
 pub const MUSIC_LOCKED: &str =
     "Цю пісню джерело не віддає без входу в акаунт або в регіоні бота 🔒 {song}";

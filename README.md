@@ -21,6 +21,8 @@ This is a rewrite of the original Node.js bot; the old code is in the git histor
   the one picked arrives as audio with its artist, title and cover
   - Searches the catalog of YouTube Music, so the list is album tracks rather
     than video clips and re-uploads
+  - A song YouTube does not give comes from SoundCloud, when it has the same
+    song in full
   - A song sent once is sent again at once, from Telegram's own copy
 - **Currency conversion**: write "50 баксов", "100€", "2к грн" or "0.1 btc" and
   the bot answers with the amount in hryvnias, dollars, euros, pounds and zlotys
@@ -286,11 +288,20 @@ press Start in the bot, and it becomes yours to hand out:
 Songs are found in the catalog of YouTube Music and fetched from YouTube with
 `yt-dlp`. From a home connection that works as it is. From a hosting provider's
 address YouTube usually answers "Sign in to confirm you're not a bot": the
-search still works, and every song then ends with "the source turns the bot's
-server away". There are two ways around it:
+search still works, but the songs do not come.
+
+The bot then looks for the song on SoundCloud, which needs no setup. Anyone
+uploads there, so it takes only a track that names the song and its artist, runs
+as long to within 7 seconds and does not call itself a remix, a cover or another
+version; the message says that the song came from SoundCloud. What labels upload
+themselves is encrypted or cut to 30 seconds, and is passed over. Of 24 songs
+tried in December 2026, 15 were found: nearly all the Ukrainian and Russian ones,
+but few of the big Western hits. When there is nothing, the bot says so.
+
+There are two ways to get the songs from YouTube itself:
 
 - `MUSIC_PROXY`: an address YouTube does not turn away, in the form
-  `yt-dlp --proxy` takes. Only the songs go through it.
+  `yt-dlp --proxy` takes. Only the songs from YouTube go through it.
 - `COOKIES_FILE`: the `cookies.txt` of a logged-in YouTube session. Use a spare
   account: YouTube may restrict one that a tool uses, and the cookies expire.
   Export it from a private window that is closed right after, or the browser
@@ -301,8 +312,9 @@ server away". There are two ways around it:
   runtime to solve, and a song then takes about 350 MB of memory for a few
   seconds.
 
-The file is the audio YouTube already has (AAC, about 130 kbit/s) put into an
-M4A as it is, so nothing is encoded on the server.
+The file is the audio the site already has (AAC, about 130 kbit/s on YouTube and
+96 to 160 on SoundCloud) put into an M4A as it is, so nothing is encoded on the
+server.
 
 ## Small servers
 
